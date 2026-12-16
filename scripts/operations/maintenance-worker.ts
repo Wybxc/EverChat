@@ -10,6 +10,7 @@ import {
   quoteIdentifier,
   type Statement,
   type StoreKind,
+  type WireValue,
 } from './storage-protocol';
 // Retain the existing Workflow binding/export during this temporary deployment.
 export { WebToolWorkflow } from '../../worker/web-tools/workflow';
@@ -25,6 +26,7 @@ export class Conversation extends DurableObject {
       tables?: string[];
       table?: string;
       offset?: number;
+      after?: WireValue[];
       job?: string;
       page?: number;
       statements?: Statement[];
@@ -87,29 +89,62 @@ export class Conversation extends DurableObject {
         .filter((row) => input.tables?.includes(row.table));
     } else if (input.action === 'rows') {
       if (!input.tables?.includes(input.table!)) throw new Error('Table outside migration scope');
-      if (input.table === 'search_fts') return Response.json([]);
+      if (input.table === 'search_fts') return Response.json({ rows: [], next: null });
       const table = quoteIdentifier(input.table!);
-      const keys = sql
+      const keyNames = sql
         .exec<{ name: string; pk: number }>(`PRAGMA table_info(${table})`)
         .toArray()
         .filter(({ pk }) => pk)
         .sort((a, b) => a.pk - b.pk)
-        .map(({ name }) => quoteIdentifier(name));
-      const rows = [];
-      let bytes = 0;
-      for (const row of sql.exec(
-        `SELECT * FROM ${table}${keys.length ? ` ORDER BY ${keys.join(',')}` : ''} LIMIT 32 OFFSET ?`,
-        input.offset ?? 0,
-      )) {
+        .map(({ name }) => name);
+      const keys = keyNames.map(quoteIdentifier);
+      if (!keys.length) throw new Error('Migration table has no primary key');
+      const args: (string | number | ArrayBuffer | Uint8Array | null)[] = [];
+      let where = '';
+      if (input.after !== undefined) {
+        if (!Array.isArray(input.after) || input.after.length !== keys.length)
+          throw new Error('Invalid row cursor');
+        const values = input.after.map((value) => {
+          const decoded = decodeValue(value);
+          return decoded instanceof Uint8Array ? (decoded.buffer as ArrayBuffer) : decoded;
+        });
+        where =
+          keys.length === 1
+            ? ` WHERE ${keys[0]} > ?`
+            : ` WHERE (${keys.join(',')}) > (${keys.map(() => '?').join(',')})`;
+        args.push(...values);
+      }
+      const rows: Record<string, WireValue>[] = [];
+      let last: Record<string, WireValue> | undefined,
+        bytes = 0,
+        more = false;
+      const fetched = sql
+        .exec(
+          `SELECT * FROM ${table}${where} ORDER BY ${keys.join(',')} LIMIT 33`,
+          ...(args as unknown as SqlStorageValue[]),
+        )
+        .toArray();
+      for (const [index, row] of fetched.entries()) {
+        if (index >= 32) {
+          more = true;
+          break;
+        }
         const encoded = Object.fromEntries(
           Object.entries(row).map(([key, value]) => [key, encodeValue(value)]),
-        );
+        ) as Record<string, WireValue>;
         const size = new TextEncoder().encode(JSON.stringify(encoded)).byteLength;
-        if (rows.length && bytes + size > 256 * 1024) break;
+        if (rows.length && bytes + size > 256 * 1024) {
+          more = true;
+          break;
+        }
         rows.push(encoded);
+        last = encoded;
         bytes += size;
       }
-      result = rows;
+      result = {
+        rows,
+        next: more && last ? keyNames.map((name) => last![name]) : null,
+      };
     } else if (input.action === 'apply') {
       if (
         !input.job ||

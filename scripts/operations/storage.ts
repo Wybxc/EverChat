@@ -20,6 +20,7 @@ import {
   type Statement,
   type StoreKind,
   type TableSchema,
+  type WireValue,
 } from './storage-protocol';
 import {
   localSnapshot,
@@ -267,14 +268,19 @@ if (action === 'prepare') {
         const schema = await call<TableSchema[]>(target, { action: 'schema' });
         const entries = await readConcurrent(schema, async (table) => {
           const values: Snapshot['rows'][string] = [];
+          let after: WireValue[] | undefined;
           while (true) {
-            const page = await call<Snapshot['rows'][string]>(target, {
+            const page = await call<{
+              rows: Snapshot['rows'][string];
+              next: WireValue[] | null;
+            }>(target, {
               action: 'rows',
               table: table.name,
-              offset: values.length,
+              ...(after ? { after } : {}),
             });
-            if (!page.length) break;
-            values.push(...page);
+            values.push(...page.rows);
+            if (!page.next) break;
+            after = page.next;
           }
           return [table.name, values] as const;
         });
