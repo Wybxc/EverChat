@@ -100,6 +100,7 @@ import {
 import { ChatComposer } from '../features/chat/ChatComposer';
 import { AttachmentUpload } from '../features/attachments/AttachmentUpload';
 import { ComposerParameters } from '../features/chat/ComposerParameters';
+import { ComposerAppChips, ComposerAppsMenu } from '../features/chat/ComposerApps';
 import { ContextEstimateNotices } from '../features/chat/ContextEstimate';
 import { ConversationActions } from '../features/chat/ConversationActions';
 import { ConversationNavigation } from '../features/chat/ConversationNavigation';
@@ -274,6 +275,7 @@ function AppContent({ initialSettings }: AppProps) {
     imageInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
     setError('');
+    setDraftAppRefs([]);
   }, [selected]);
   const [error, setError] = useState<UiMessage>('');
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -282,6 +284,7 @@ function AppContent({ initialSettings }: AppProps) {
   const globalSearchReturn = useRef<HTMLElement | null>(null);
   const searchNavigated = useRef(false);
   const [sending, setSending] = useState(false);
+  const [draftAppRefs, setDraftAppRefs] = useState<string[]>([]);
   const { viewportRef, contentRef, viewport, content, scrollToBottom, pauseFollowing } =
     useChatScroll(selected);
   const anchorBranch = useBranchScrollAnchor(viewport, content, selected);
@@ -574,7 +577,12 @@ function AppContent({ initialSettings }: AppProps) {
         ? (snapshot.settings ?? DEFAULT_CONVERSATION_SETTINGS)
         : newConversationSettings;
   const resetNewTools = () => {
-    const settings = { ...newConversationSettings, tools: [], serverTools: [], remoteMcp: [] };
+    const settings = {
+      ...newConversationSettings,
+      tools: [],
+      serverTools: [],
+      mcp: { enabled: true, appOverrides: {} },
+    };
     setNewConversationSettings(settings);
     write('conversation-settings:new', settings);
     writeChatCache('conversation-settings-draft:new', { settings, dirty: false });
@@ -607,6 +615,7 @@ function AppContent({ initialSettings }: AppProps) {
       setDraft(item.input.content ?? '');
       setDraftImages(item.images ?? []);
       setDraftFiles(item.files ?? []);
+      setDraftAppRefs(item.input.appRefs ?? []);
       writeChatCache(`draft:${item.conversation.id}`, {
         text: item.input.content ?? '',
         images: item.images ?? [],
@@ -1072,6 +1081,7 @@ function AppContent({ initialSettings }: AppProps) {
       setDraft('');
       setDraftImages([]);
       setDraftFiles([]);
+      setDraftAppRefs([]);
     }
     if (!selected) resetNewTools();
     if (!selected) navigate(conversation.id, true);
@@ -1102,6 +1112,7 @@ function AppContent({ initialSettings }: AppProps) {
       await queue({
         requestId: crypto.randomUUID(),
         content,
+        ...(draftAppRefs.length ? { appRefs: draftAppRefs } : {}),
         ...(draftFiles.length
           ? {
               fileInputModes: Object.fromEntries(
@@ -2237,11 +2248,12 @@ function AppContent({ initialSettings }: AppProps) {
                 }}
                 attachments={(contextPreview) =>
                   selected &&
-                  (draftFiles.length > 0 || draftImages.length > 0) && (
+                  (draftFiles.length > 0 || draftImages.length > 0 || draftAppRefs.length > 0) && (
                     <div
                       data-testid="draft-previews"
                       className="draft-previews mb-2 max-h-[min(9rem,20dvh)] overflow-y-auto overscroll-contain p-1"
                     >
+                      <ComposerAppChips selected={draftAppRefs} onChange={setDraftAppRefs} />
                       <DocumentPreviews
                         conversationId={selected}
                         files={draftFiles}
@@ -2314,6 +2326,14 @@ function AppContent({ initialSettings }: AppProps) {
                 compact={compactComposer}
                 toolbar={(draft, contextPreview) => (
                   <>
+                    {selectedModel && (
+                      <ComposerAppsMenu
+                        policy={conversationSettings.mcp}
+                        selected={draftAppRefs}
+                        disabled={!canAttemptCapability(selectedModel.metadata, 'toolCalls')}
+                        onChange={setDraftAppRefs}
+                      />
+                    )}
                     {session.attachmentsConfigured && (
                       <ActionMenu
                         label={t(($) => $.addAttachment)}

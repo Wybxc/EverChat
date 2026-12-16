@@ -26,6 +26,7 @@ export type Row = Omit<Message, 'parts' | 'waitingForSummary'> & {
   imageResult?: string | null;
   fileResult?: string | null;
   toolResult?: string | null;
+  appResult?: string | null;
   continuationResult?: string | null;
   waitingForSummary?: string | null;
 } & Record<string, SqlStorageValue>;
@@ -46,6 +47,7 @@ export class ConversationMessages {
       imageResult,
       fileResult,
       toolResult,
+      appResult,
       continuationResult,
       waitingForSummary,
       content,
@@ -59,6 +61,7 @@ export class ConversationMessages {
     return {
       ...message,
       ...(toolResult ? { tools: JSON.parse(toolResult) as PublicToolTask } : {}),
+      ...(appResult ? { appRefs: JSON.parse(appResult) as string[] } : {}),
       ...(continuationResult
         ? { continuation: { stages: [], ...JSON.parse(continuationResult) } }
         : {}),
@@ -91,10 +94,10 @@ export class ConversationMessages {
       ? "messages.id, messages.role, '' AS content, NULL AS reasoning, messages.status, messages.createdAt, messages.runId, messages.parentId, messages.revisionOf, messages.error, messages.providerId, messages.model, messages.modelName, messages.streamVersion, messages.durableOffset"
       : 'messages.*';
     const attachments = metadataOnly
-      ? 'NULL AS imageResult, NULL AS fileResult, NULL AS toolResult'
-      : 'message_images.payload AS imageResult, message_files.payload AS fileResult, message_web_tools.payload AS toolResult';
+      ? 'NULL AS imageResult, NULL AS fileResult, NULL AS toolResult, NULL AS appResult'
+      : 'message_images.payload AS imageResult, message_files.payload AS fileResult, message_web_tools.payload AS toolResult, message_app_refs.payload AS appResult';
     return this.query<Row>(
-      `SELECT ${columns}, message_continuations.payload AS continuationResult, message_deletions.deletedAt, message_generations.payload AS generationResult, message_summaries.payload AS summaryResult, ${attachments}, run_dependencies.summaryId AS waitingForSummary FROM messages LEFT JOIN message_continuations ON message_continuations.messageId = messages.id LEFT JOIN message_deletions ON message_deletions.id = messages.id LEFT JOIN message_generations ON message_generations.messageId = messages.id LEFT JOIN message_summaries ON message_summaries.messageId = messages.id LEFT JOIN message_images ON message_images.messageId = messages.id LEFT JOIN message_files ON message_files.messageId = messages.id LEFT JOIN message_web_tools ON message_web_tools.messageId = messages.id LEFT JOIN run_dependencies ON run_dependencies.runId = messages.runId ORDER BY messages.rowid`,
+      `SELECT ${columns}, message_continuations.payload AS continuationResult, message_deletions.deletedAt, message_generations.payload AS generationResult, message_summaries.payload AS summaryResult, ${attachments}, run_dependencies.summaryId AS waitingForSummary FROM messages LEFT JOIN message_continuations ON message_continuations.messageId = messages.id LEFT JOIN message_deletions ON message_deletions.id = messages.id LEFT JOIN message_generations ON message_generations.messageId = messages.id LEFT JOIN message_summaries ON message_summaries.messageId = messages.id LEFT JOIN message_images ON message_images.messageId = messages.id LEFT JOIN message_files ON message_files.messageId = messages.id LEFT JOIN message_web_tools ON message_web_tools.messageId = messages.id LEFT JOIN message_app_refs ON message_app_refs.messageId = messages.id LEFT JOIN run_dependencies ON run_dependencies.runId = messages.runId ORDER BY messages.rowid`,
     );
   }
 
@@ -156,7 +159,7 @@ export class ConversationMessages {
 
   rawMessage(id: string): Message | undefined {
     const row = this.query<Row>(
-      'SELECT messages.*, message_continuations.payload AS continuationResult, message_deletions.deletedAt, message_generations.payload AS generationResult, message_summaries.payload AS summaryResult, message_images.payload AS imageResult, message_files.payload AS fileResult, message_web_tools.payload AS toolResult, run_dependencies.summaryId AS waitingForSummary FROM messages LEFT JOIN message_continuations ON message_continuations.messageId = messages.id LEFT JOIN message_deletions ON message_deletions.id = messages.id LEFT JOIN message_generations ON message_generations.messageId = messages.id LEFT JOIN message_summaries ON message_summaries.messageId = messages.id LEFT JOIN message_images ON message_images.messageId = messages.id LEFT JOIN message_files ON message_files.messageId = messages.id LEFT JOIN message_web_tools ON message_web_tools.messageId = messages.id LEFT JOIN run_dependencies ON run_dependencies.runId = messages.runId WHERE messages.id = ?',
+      'SELECT messages.*, message_continuations.payload AS continuationResult, message_deletions.deletedAt, message_generations.payload AS generationResult, message_summaries.payload AS summaryResult, message_images.payload AS imageResult, message_files.payload AS fileResult, message_web_tools.payload AS toolResult, message_app_refs.payload AS appResult, run_dependencies.summaryId AS waitingForSummary FROM messages LEFT JOIN message_continuations ON message_continuations.messageId = messages.id LEFT JOIN message_deletions ON message_deletions.id = messages.id LEFT JOIN message_generations ON message_generations.messageId = messages.id LEFT JOIN message_summaries ON message_summaries.messageId = messages.id LEFT JOIN message_images ON message_images.messageId = messages.id LEFT JOIN message_files ON message_files.messageId = messages.id LEFT JOIN message_web_tools ON message_web_tools.messageId = messages.id LEFT JOIN message_app_refs ON message_app_refs.messageId = messages.id LEFT JOIN run_dependencies ON run_dependencies.runId = messages.runId WHERE messages.id = ?',
       id,
     ).toArray()[0];
     return row && this.decorate(row);
@@ -414,6 +417,12 @@ export class ConversationMessages {
         'INSERT INTO message_images VALUES (?, ?)',
         message.id,
         JSON.stringify(messageImages(message)),
+      );
+    if (message.appRefs?.length && !message.deletedAt)
+      this.query(
+        'INSERT INTO message_app_refs VALUES (?, ?)',
+        message.id,
+        JSON.stringify(message.appRefs),
       );
   }
 }

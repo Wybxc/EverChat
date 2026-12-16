@@ -89,6 +89,7 @@ export type RemoteMcpSelection = v.InferOutput<typeof remoteMcpSelectionsSchema>
 export type ResolvedRemoteMcp = Omit<RemoteMcpConnection, 'hasToken'> & {
   tools: RemoteMcpTool[];
   executor?: RemoteMcpSelection['executor'];
+  permission?: 'ask' | 'read-only' | 'allow-all';
 };
 export function hostedMcpVendor(config: Pick<ProviderConfig, 'provider' | 'baseUrl'>) {
   const host = new URL(config.baseUrl).origin;
@@ -105,7 +106,10 @@ export const remoteMcpCallSchema = v.strictObject({
   arguments: boundedObject,
 });
 export type RemoteMcpCall = v.InferOutput<typeof remoteMcpCallSchema>;
-export const remoteMcpApprovalSchema = v.strictObject({ approve: v.boolean() });
+export const remoteMcpApprovalSchema = v.strictObject({
+  approve: v.boolean(),
+  remember: v.optional(v.boolean()),
+});
 export const remoteMcpDecisionSchema = v.strictObject({
   endpoint: v.pipe(text(1200), v.check(remoteMcpEndpoint)),
   title: text(180),

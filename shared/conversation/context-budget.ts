@@ -1,4 +1,5 @@
 import { toolDefinitions } from '../tools/definitions';
+import { MCP_CALL_TOOL, MCP_DISCOVER_TOOL } from '../tools/mcp-apps';
 import { ATTACHMENT_TOOL_NAMES } from '../attachments/tools';
 import { resolveDocumentModes } from '../attachments/input-mode';
 import * as v from 'valibot';
@@ -135,7 +136,7 @@ export function buildContext(
   content: string,
   config: Pick<
     ProviderConfig,
-    'systemPrompt' | 'maxOutputTokens' | 'modelMetadata' | 'serverTools' | 'remoteMcp'
+    'systemPrompt' | 'maxOutputTokens' | 'modelMetadata' | 'serverTools' | 'remoteMcp' | 'mcpApps'
   >,
   settings: Pick<ConversationSettings, 'recentMessages' | 'contextBudget'>,
   summary?: { id: string; content: string; coveredMessages: number; sourceIds?: string[] },
@@ -186,7 +187,12 @@ export function buildContext(
     : 0;
   const serverToolTokens =
     (config.serverTools?.length ? estimateTextTokens(JSON.stringify(config.serverTools)) + 32 : 0) +
-    (config.remoteMcp?.length ? estimateTextTokens(JSON.stringify(config.remoteMcp)) + 96 : 0);
+    (config.remoteMcp?.length ? estimateTextTokens(JSON.stringify(config.remoteMcp)) + 96 : 0) +
+    (config.mcpApps?.length
+      ? estimateTextTokens(
+          JSON.stringify(toolDefinitions([MCP_DISCOVER_TOOL, MCP_CALL_TOOL], config)),
+        ) + 96
+      : 0);
   let usedAttachmentTools = [
     files,
     ...requiredTail.map((m) => m.files ?? []),

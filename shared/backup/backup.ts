@@ -58,6 +58,7 @@ export interface BackupMessage {
   generation?: Message['generation'];
   summary?: Message['summary'];
   tools?: Message['tools'];
+  appRefs?: string[];
   continuation?: Message['continuation'];
   inputEvidence?: InputEvidenceBackup;
   deletedAt?: number | null;
@@ -132,6 +133,7 @@ export function backupMessage(message: Message): BackupMessage {
       ? { continuation: { ...message.continuation, detached: true as const } }
       : {}),
     ...(!message.deletedAt && message.role === 'assistant' && generation ? { generation } : {}),
+    ...(!message.deletedAt && message.appRefs?.length ? { appRefs: message.appRefs } : {}),
     ...(message.summary ? { summary: message.summary } : {}),
     ...(!message.deletedAt && message.tools
       ? {
@@ -225,6 +227,17 @@ export function validateBackup(value: unknown): EverChatBackup {
       )
     )
       throw new AppError(problem('BACKUP_INVALID'), '备份中的消息字段无效。');
+    const appRefs =
+      message.appRefs === undefined
+        ? undefined
+        : Array.isArray(message.appRefs) &&
+            message.appRefs.length <= 4 &&
+            message.appRefs.every((value) => typeof value === 'string' && isUuid(value)) &&
+            new Set(message.appRefs).size === message.appRefs.length
+          ? (message.appRefs as string[])
+          : null;
+    if (appRefs === null || (appRefs && message.role !== 'user'))
+      throw new AppError(problem('BACKUP_INVALID'), '备份中的应用引用无效。');
     const fields = {
       id: message.id,
       role: message.role,
@@ -238,6 +251,7 @@ export function validateBackup(value: unknown): EverChatBackup {
       model: message.model,
       modelName: message.modelName,
       ...(message.deletedAt ? { deletedAt: message.deletedAt } : {}),
+      ...(appRefs?.length ? { appRefs } : {}),
       ...(summary?.success ? { summary: summary.output } : {}),
     } as BackupMessage;
     const continuation =

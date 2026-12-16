@@ -134,6 +134,7 @@ async function generationSource(request: APIRequestContext, model = 'metadata-co
     recentMessages: null,
     contextBudget: null,
     tools: [],
+    mcp: { enabled: true, appOverrides: {} },
     autoCompression: { enabled: false, threshold: 80, model: null },
   };
   expect(

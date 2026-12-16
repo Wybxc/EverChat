@@ -31,6 +31,7 @@ import { ReasoningContent } from './ReasoningContent';
 import { ProviderToolActivity } from './ProviderToolActivity';
 import { ProviderArtifacts } from './ProviderArtifacts';
 import { RemoteMcpApprovals } from './RemoteMcpApprovals';
+import { MessageAppRefs } from './ComposerApps';
 import { MarkdownContent } from './rendering/MarkdownContent';
 import { UserMessageBubble } from './UserMessageBubble';
 import { isReportedToolFailure } from './message-errors';
@@ -157,6 +158,7 @@ export function MessageView({
       >
         <ChatMessage align="end">
           <MessageContent className="gap-1.5">
+            <MessageAppRefs ids={message.appRefs ?? []} />
             <DocumentPreviews conversationId={conversationId} files={messageFiles(message)} />
             <ImagePreviews conversationId={conversationId} images={messageImages(message)} />
             {editing ? (

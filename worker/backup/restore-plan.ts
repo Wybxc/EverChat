@@ -66,6 +66,7 @@ export function planConversationRestore(backup: ConversationBackup):
         }
       : {}),
     ...(!source.deletedAt && source.tools ? { tools: source.tools } : {}),
+    ...(source.appRefs?.length ? { appRefs: source.appRefs } : {}),
   }));
   const batches: Message[][] = [],
     settings = backup.settings ?? DEFAULT_CONVERSATION_SETTINGS;

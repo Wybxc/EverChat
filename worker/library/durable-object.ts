@@ -81,11 +81,17 @@ import { RemoteMcpStore } from '../remote-mcp/store';
 import type { ServerToolProbeKind } from '../../shared/tools/server-tools';
 import { probeServerTool } from '../providers/server-tool-probe';
 import type {
-  RemoteMcpConnectionInput,
   RemoteMcpSelection,
   ResolvedRemoteMcp,
   RemoteMcpCall,
 } from '../../shared/tools/remote-mcp';
+import type {
+  McpAppInput,
+  McpDiscoverInput,
+  ResolvedMcpApp,
+  ConversationMcpPolicy,
+} from '../../shared/tools/mcp-apps';
+import type { McpApp } from '../../shared/tools/mcp-apps';
 import { sendWebPush } from '../notifications/push';
 import { NotificationRegistry } from '../notifications/registry';
 import { initializeStorageSchema } from '../platform/storage-schema';
@@ -338,8 +344,15 @@ export class Library extends DurableObject<Env> {
   listRemoteMcp() {
     return this.remoteMcp().list();
   }
-  saveRemoteMcp(id: string, input: RemoteMcpConnectionInput) {
-    return this.remoteMcp().save(id, input);
+  async saveRemoteMcp(id: string, input: McpAppInput) {
+    await this.remoteMcp().save(id, input);
+    return this.remoteMcp().discover(id);
+  }
+  refreshRemoteMcp(id: string) {
+    return this.remoteMcp().discover(id);
+  }
+  revokeRemoteMcpGrant(id: string, tool: string) {
+    return this.remoteMcp().revokeToolGrant(id, tool);
   }
   removeRemoteMcp(id: string) {
     return this.remoteMcp().remove(id);
@@ -349,6 +362,25 @@ export class Library extends DurableObject<Env> {
   }
   resolveRemoteMcp(selections: RemoteMcpSelection[]) {
     return this.remoteMcp().resolve(selections);
+  }
+  resolveMcpApps(policy: ConversationMcpPolicy, mentioned: readonly string[] = []) {
+    return this.remoteMcp().resolveApps(policy, mentioned);
+  }
+  discoverMcpTools(snapshots: readonly ResolvedMcpApp[], input: McpDiscoverInput) {
+    return this.remoteMcp().discoverTools(snapshots, input);
+  }
+  prepareMcpCall(
+    snapshot: ResolvedMcpApp,
+    input: { app: string; tool: string; arguments: Record<string, unknown> },
+    approval?: Parameters<ReturnType<Library['remoteMcp']>['prepareMcpCall']>[2],
+  ) {
+    return this.remoteMcp().prepareMcpCall(snapshot, input, approval);
+  }
+  grantMcpTool(
+    snapshot: ResolvedMcpApp,
+    approval: Parameters<ReturnType<Library['remoteMcp']>['grantTool']>[1],
+  ) {
+    return this.remoteMcp().grantTool(snapshot, approval);
   }
   remoteMcpCredential(
     connection: ResolvedRemoteMcp,

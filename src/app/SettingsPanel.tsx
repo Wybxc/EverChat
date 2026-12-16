@@ -54,12 +54,14 @@ const tabs = [
   { id: 'web-tools', label: 'webTools' },
   { id: 'usage', label: 'usage' },
   { id: 'shares', label: 'sharing' },
+  { id: 'apps', label: 'apps' },
   { id: 'mcp', label: 'mcp' },
 ] as const;
 export type SettingsTab = (typeof tabs)[number]['id'];
 const ShareManagement = lazy(() => import('../features/sharing/ShareManagement'));
 const UsageSettings = lazy(() => import('../features/usage/UsageSettings'));
 const McpSettings = lazy(() => import('../features/mcp/McpSettings'));
+const AppsSettings = lazy(() => import('../features/apps/AppsSettings'));
 
 export function SettingsPanel(props: PanelProps) {
   const { t } = useTranslation('app', { useSuspense: false });
@@ -237,6 +239,17 @@ export function SettingsPanel(props: PanelProps) {
                       }}
                     />
                   </section>
+                  {open && tab === 'apps' && (
+                    <section
+                      id="settings-panel-apps"
+                      role="tabpanel"
+                      aria-labelledby="settings-tab-apps"
+                    >
+                      <Suspense fallback={<LoadingContent label={t(($) => $.apps)} />}>
+                        <AppsSettings />
+                      </Suspense>
+                    </section>
+                  )}
                   {open && tab === 'mcp' && (
                     <section
                       id="settings-panel-mcp"

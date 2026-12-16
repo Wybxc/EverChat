@@ -100,6 +100,43 @@ test('conversation tools default to off and accept only independent, unique read
   }
 });
 
+test('conversation MCP policy keeps availability overrides separate from permissions', () => {
+  assert.deepEqual(defaults.mcp, { enabled: true, appOverrides: {} });
+  const appId = crypto.randomUUID();
+  assert.equal(
+    v.safeParse(conversationSettingsSchema, {
+      ...defaults,
+      mcp: { enabled: true, appOverrides: { [appId]: 'disabled' } },
+    }).success,
+    true,
+  );
+  assert.equal(
+    v.safeParse(conversationSettingsSchema, {
+      ...defaults,
+      mcp: { enabled: false, appOverrides: {} },
+    }).success,
+    true,
+  );
+  assert.equal(
+    v.safeParse(conversationSettingsSchema, {
+      ...defaults,
+      mcp: { enabled: true, appOverrides: { [appId]: 'allow-all' } },
+    }).success,
+    false,
+  );
+  assert.equal(
+    v.safeParse(conversationSettingsSchema, {
+      ...defaults,
+      mcp: {
+        enabled: true,
+        appOverrides: {},
+        legacySelections: [{ id: appId, revision: crypto.randomUUID(), tools: ['read_note'] }],
+      },
+    }).success,
+    true,
+  );
+});
+
 test('web search adds supported native tools once and leaves manual choices independent', () => {
   const providerId = crypto.randomUUID();
   const model: ProviderConfig = {

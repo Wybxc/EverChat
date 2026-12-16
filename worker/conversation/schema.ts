@@ -61,6 +61,9 @@ export function initializeConversation(sql: SqlStorage, metrics: boolean) {
     'CREATE TABLE IF NOT EXISTS message_web_tools (messageId TEXT PRIMARY KEY, rootId TEXT NOT NULL UNIQUE, enabled TEXT NOT NULL, requestHash TEXT NOT NULL, payload TEXT NOT NULL)',
   );
   sql.exec(
+    'CREATE TABLE IF NOT EXISTS message_app_refs (messageId TEXT PRIMARY KEY, payload TEXT NOT NULL)',
+  );
+  sql.exec(
     'CREATE TABLE IF NOT EXISTS tool_workflows (rootId TEXT PRIMARY KEY, conversationId TEXT NOT NULL, created INTEGER NOT NULL DEFAULT 0, nextAt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)',
   );
   sql.exec('CREATE TABLE IF NOT EXISTS tool_model_permits (runId TEXT PRIMARY KEY)');

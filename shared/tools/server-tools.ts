@@ -1,5 +1,6 @@
 import * as v from 'valibot';
 import type { ConversationSettings } from '../conversation/types';
+import type { ConversationMcpPolicy } from './mcp-apps';
 import type { ProviderConfig } from '../providers/types';
 import { AppError, problem } from '../errors/descriptor';
 import type { WebToolName } from './tasks';
@@ -245,8 +246,11 @@ export function canCombineServerAndLocalTools(model: Pick<Model, 'provider' | 'm
 
 export function preferredServerWebTools(
   model: Model & { providerId?: string },
-  settings: Pick<ConversationSettings, 'serverTools' | 'remoteMcp'>,
+  settings: Pick<ConversationSettings, 'serverTools'> & { mcp?: ConversationMcpPolicy },
   requested: readonly WebToolName[] = [],
+  localMcp = Boolean(
+    settings.mcp?.legacySelections?.some(({ executor }) => executor !== 'provider'),
+  ),
 ) {
   if (!requested.length) return [];
   if (
@@ -254,11 +258,7 @@ export function preferredServerWebTools(
     selectedModelServerTools(model, settings.serverTools).some(({ tool }) => tool === 'file-search')
   )
     return [];
-  if (
-    !canCombineServerAndLocalTools(model) &&
-    settings.remoteMcp?.some(({ executor }) => executor !== 'provider')
-  )
-    return [];
+  if (!canCombineServerAndLocalTools(model) && localMcp) return [];
   return serverToolCatalog(model).filter(
     ({ tool }) =>
       (tool === 'web-search' && requested.includes('web_search')) ||
