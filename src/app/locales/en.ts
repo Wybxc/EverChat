@@ -10,6 +10,7 @@ export default {
   webTools: 'Web',
   usage: 'Usage',
   sharing: 'Sharing',
+  apps: 'Apps',
   mcp: 'MCP',
   sessionChanged: 'Your sign-in session has changed.',
   settingsCategories: 'Settings categories',

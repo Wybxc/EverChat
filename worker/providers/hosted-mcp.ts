@@ -33,14 +33,20 @@ export function addHostedMcp(
     payload.max_tool_calls ??= 4;
     payload.tools = [
       ...tools,
-      ...authorized.map(({ connection, token, label }) => ({
-        type: 'mcp',
-        server_label: label,
-        server_url: connection.endpoint,
-        allowed_tools: connection.tools.map(({ name }) => name),
-        require_approval: 'always',
-        ...(token ? { authorization: token } : {}),
-      })),
+      ...authorized.map(({ connection, token, label }) => {
+        const auto =
+          connection.permission === 'allow-all' ||
+          (connection.permission === 'read-only' &&
+            connection.tools.every((tool) => tool.readOnly));
+        return {
+          type: 'mcp',
+          server_label: label,
+          server_url: connection.endpoint,
+          allowed_tools: connection.tools.map(({ name }) => name),
+          require_approval: auto ? 'never' : 'always',
+          ...(token ? { authorization: token } : {}),
+        };
+      }),
     ];
     return { ...init, body: JSON.stringify(payload) };
   }

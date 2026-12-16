@@ -9,9 +9,22 @@ import { AppError, errorIssueSchema, problem } from '../errors/descriptor';
 import { canAttemptCapability } from '../models/metadata';
 import type { ResolvedModelMetadata } from '../models/types';
 import { REMOTE_MCP_TOOL, remoteMcpCallSchema, remoteMcpDecisionSchema } from './remote-mcp';
+import {
+  MCP_DISCOVER_TOOL,
+  MCP_CALL_TOOL,
+  mcpCallApprovalSchema,
+  mcpCallSchema,
+  mcpDiscoverSchema,
+} from './mcp-apps';
 
 export const WEB_TOOL_NAMES = ['web_search', 'read_webpage'] as const;
-export const TOOL_NAMES = [...WEB_TOOL_NAMES, ...ATTACHMENT_TOOL_NAMES, REMOTE_MCP_TOOL] as const;
+export const TOOL_NAMES = [
+  ...WEB_TOOL_NAMES,
+  ...ATTACHMENT_TOOL_NAMES,
+  REMOTE_MCP_TOOL,
+  MCP_DISCOVER_TOOL,
+  MCP_CALL_TOOL,
+] as const;
 export type WebToolName = (typeof TOOL_NAMES)[number];
 export type NetworkToolName = (typeof WEB_TOOL_NAMES)[number];
 export const MAX_TOOL_INPUT_BYTES = MAX_SQL_PAYLOAD_BYTES;
@@ -71,6 +84,8 @@ export const webToolInputSchemas = {
   web_search: v.strictObject({ query: safeText(500) }),
   read_webpage: v.strictObject({ url: webUrlInput }),
   remote_mcp: remoteMcpCallSchema,
+  mcp_discover: mcpDiscoverSchema,
+  mcp_call: mcpCallSchema,
 };
 export function webToolInputSchemasFor(provider?: 'tavily' | 'deepseek') {
   return provider === 'deepseek'
@@ -96,6 +111,17 @@ const webToolCallSchema = v.variant('name', [
     input: remoteMcpCallSchema,
     approval: v.optional(remoteMcpDecisionSchema),
     hosted: v.optional(v.literal(true)),
+  }),
+  v.strictObject({
+    id: callId,
+    name: v.literal(MCP_DISCOVER_TOOL),
+    input: mcpDiscoverSchema,
+  }),
+  v.strictObject({
+    id: callId,
+    name: v.literal(MCP_CALL_TOOL),
+    input: mcpCallSchema,
+    approval: v.optional(mcpCallApprovalSchema),
   }),
   v.strictObject({
     id: callId,
@@ -188,7 +214,7 @@ const webToolOutcomeSchema = v.variant('status', [
     status: v.literal('completed'),
     sources: v.array(sourceSchema),
     attachment: v.optional(attachmentToolResultSchema),
-    remoteOutput: v.optional(v.pipe(v.string(), v.maxLength(8192))),
+    remoteOutput: v.optional(v.pipe(v.string(), v.maxLength(20_000))),
     approved: v.optional(v.boolean()),
     warnings: v.optional(v.pipe(v.array(safeText(200)), v.maxLength(5))),
   }),
@@ -306,9 +332,9 @@ export const publicToolTaskSchema = v.pipe(
           (task.status !== 'active' && ['queued', 'approval', 'running'].includes(item.state)) ||
           (item.state === 'approval' &&
             !(
-              item.call.name === REMOTE_MCP_TOOL &&
               !('invalid' in item.call) &&
-              item.call.approval
+              ((item.call.name === REMOTE_MCP_TOOL && item.call.approval) ||
+                (item.call.name === MCP_CALL_TOOL && item.call.approval))
             )) ||
           (task.status === 'completed' && item.state === 'cancelled') ||
           ('invalid' in item.call && item.state !== 'failed')

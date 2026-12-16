@@ -1,5 +1,6 @@
 import 'i18next';
 import type mcp from '../../features/mcp/locales/en';
+import type apps from '../../features/apps/locales/en';
 import type app from '../../app/locales/en';
 import type chat from '../../features/chat/locales/en';
 import type library from '../../features/library/locales/en';
@@ -32,6 +33,7 @@ declare module 'i18next' {
     strictKeyChecks: true;
     resources: {
       mcp: typeof mcp;
+      apps: typeof apps;
       errors: typeof errors;
       presets: typeof presets;
       'web-tools': typeof webtools;

@@ -12,6 +12,11 @@ import { AppError, problem } from '../../shared/errors/descriptor';
 import type { ProviderConfig } from '../../shared/providers/types';
 import { MAX_REMOTE_MCP_CALLS, REMOTE_MCP_TOOL } from '../../shared/tools/remote-mcp';
 import {
+  MCP_CALL_TOOL,
+  MCP_DISCOVER_TOOL,
+  MAX_MCP_DISCOVER_CALLS,
+} from '../../shared/tools/mcp-apps';
+import {
   validateWebToolOutcome,
   type PublicToolTask,
   type WebToolCandidate,
@@ -338,18 +343,21 @@ export class ToolTaskJournal {
     )
       taskError('模型步骤未认领或供应商身份变化。');
     validateProviderToolTurn(turn, JSON.parse(root.enabled), config);
+    const countCalls = (name: string) =>
+      this.query<{ total: number }>(
+        "SELECT COUNT(*) AS total FROM web_tool_calls WHERE rootId=? AND json_extract(payload,'$.name')=?",
+        root.id,
+        name,
+      ).one().total;
     const remoteCount = turn.calls.filter((call) => call.name === REMOTE_MCP_TOOL).length;
-    if (
-      remoteCount &&
-      remoteCount +
-        this.query<{ total: number }>(
-          "SELECT COUNT(*) AS total FROM web_tool_calls WHERE rootId=? AND json_extract(payload,'$.name')=?",
-          root.id,
-          REMOTE_MCP_TOOL,
-        ).one().total >
-        MAX_REMOTE_MCP_CALLS
-    )
+    if (remoteCount && remoteCount + countCalls(REMOTE_MCP_TOOL) > MAX_REMOTE_MCP_CALLS)
       taskError('已达到本轮远程 MCP 调用次数上限。');
+    const discoverCount = turn.calls.filter((call) => call.name === MCP_DISCOVER_TOOL).length;
+    if (discoverCount && discoverCount + countCalls(MCP_DISCOVER_TOOL) > MAX_MCP_DISCOVER_CALLS)
+      taskError('已达到本轮应用工具发现次数上限。');
+    const appCallCount = turn.calls.filter((call) => call.name === MCP_CALL_TOOL).length;
+    if (appCallCount && appCallCount + countCalls(MCP_CALL_TOOL) > MAX_REMOTE_MCP_CALLS)
+      taskError('已达到本轮应用工具调用次数上限。');
     const callState = (call: WebToolCandidate): Call['state'] =>
       call.invalid
         ? 'failed'
@@ -450,6 +458,24 @@ export class ToolTaskJournal {
     this.query('UPDATE web_tool_tasks SET toolRequests = toolRequests + 1 WHERE id = ?', rootId);
     return true;
   }
+  requireApproval(rootId: string, callId: string, approval: Record<string, unknown>) {
+    const root = this.root(rootId);
+    this.active(root);
+    const model = this.current(root);
+    const row = this.calls(model.runId).find((item) => item.callId === callId);
+    if (!row) taskError('找不到待确认的远程 MCP 调用。');
+    const call = JSON.parse(row!.payload) as WebToolCandidate;
+    if (row!.state !== 'queued' || call.invalid || call.name !== MCP_CALL_TOOL || call.approval)
+      taskError('该工具调用无需或不能再次请求确认。');
+    this.query(
+      'UPDATE web_tool_calls SET state = ?, payload = ? WHERE rootId = ? AND callId = ?',
+      'approval',
+      serialized({ ...call, approval }),
+      rootId,
+      callId,
+    );
+    return { round: root.round, index: row!.ordinal };
+  }
   decideRemoteCall(rootId: string, callId: string, approve: boolean) {
     const root = this.root(rootId);
     this.active(root);
@@ -457,7 +483,11 @@ export class ToolTaskJournal {
     const row = this.calls(model.runId).find((item) => item.callId === callId);
     if (!row) taskError('找不到待确认的远程 MCP 调用。');
     const call = JSON.parse(row!.payload) as WebToolCandidate;
-    if (call.invalid || call.name !== REMOTE_MCP_TOOL || !call.approval)
+    if (
+      call.invalid ||
+      (call.name !== REMOTE_MCP_TOOL && call.name !== MCP_CALL_TOOL) ||
+      !call.approval
+    )
       taskError('该工具调用无需确认。');
     if (!call.invalid && call.name === REMOTE_MCP_TOOL && call.hosted) {
       if (row!.state === 'approval') {
@@ -487,7 +517,7 @@ export class ToolTaskJournal {
           ? null
           : serialized({
               id: callId,
-              name: REMOTE_MCP_TOOL,
+              name: call.name,
               status: 'failed',
               error: '用户拒绝了远程 MCP 调用。',
               issue: problem('TOOL_INVALID'),

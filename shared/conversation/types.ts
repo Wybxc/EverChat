@@ -7,7 +7,7 @@ import type { ModelSelection, ReasoningEffort } from '../models/types';
 import type { ActivityIndex, ConversationActivity } from './activity';
 import type { TitleSource, TitleTaskInfo } from './titles';
 import type { ModelServerTools } from '../tools/server-tools';
-import type { RemoteMcpSelection } from '../tools/remote-mcp';
+import type { ConversationMcpPolicy } from '../tools/mcp-apps';
 export type MessageStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
 
 export interface Message {
@@ -32,6 +32,7 @@ export interface Message {
   durableOffset?: number;
   liveOffset?: number;
   tools?: PublicToolTask;
+  appRefs?: string[];
   continuation?: AnswerContinuation;
 }
 
@@ -87,12 +88,13 @@ export interface ConversationSettings {
   contextBudget: number | null;
   tools: WebToolName[];
   serverTools?: ModelServerTools[];
-  remoteMcp?: RemoteMcpSelection[];
+  mcp: ConversationMcpPolicy;
   autoCompression: { enabled: boolean; threshold: number; model: ModelSelection | null };
 }
 
 export interface SubmitInput {
   requestId: string;
+  appRefs?: string[];
   content?: string;
   imageIds?: string[];
   fileIds?: string[];

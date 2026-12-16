@@ -227,3 +227,9 @@ PR [#19](https://github.com/Wybxc/EverChat/pull/19) 的必需检查通过后，�
 维护前业务版本 `b67ff3a5-91c3-433a-bf07-2151f782ecd2`，维护版本 `2b6aaa1e-fb73-49c1-9fd4-cce12b5e2727`，首次正式恢复版本 `d02559ef-d8f9-4d9a-9fe4-ac19c5c33daa`；合并提交 `e204ac1fc28f7b360cd10020f6c70f2a3f3c9dc2`。回滚必须先离线恢复 schema 6 并核验，再恢复旧代码。
 
 私有备份位于 `.wrangler/operations/idle-sync-2026-11-01`，目录 0700、文件 0600，692 份原始快照、预期快照、补丁和规范文本的校验值已复核；Access 会话及临时认证头已移除。225 个原有可见对话的全部消息与分支标识线上读回通过，新增／改名／置顶通知及双路自动心跳正常，空测试对话已删除。后续 Cloudflare 自动构建成功发布版本 `9a556fcb-d887-4ca9-b8e2-cfbc57a1983d`；具体证据见[生产验收记录](../measurements/sync-idle-reads-after-2026-11-01.md#生产发布与验收)。
+
+## MCP Apps 存储版本 8
+
+远程 MCP 应用升级要求 Conversation／Library 的 `storage_schema` 从 7 升至 8。本地 `convert` 为 Conversation 新增空的 `message_app_refs` 表，并把 `conversation_settings.remoteMcp` 转换为 `mcp` 策略：非空旧白名单原样保存到 `mcp.legacySelections`（`mcp.enabled: true`），空或缺失的旧配置转换为 `mcp.enabled: false`，避免历史对话自动获得全局应用。Library 的连接 ID、凭据、工具目录和既有表不重写；应用的新策略字段在现有连接存储中按保守默认值读取并随保存升级。
+
+仍使用既有维护窗口流程：`prepare → preflight → backup → convert → apply → verify → cleanup`；备份与转换清单包含 `message_app_refs`。旧版业务代码和未迁移的版本 7 数据库不能被新代码读取；回滚需先恢复本批原始备份并核验，再恢复维护前业务版本。历史对话的旧 Provider Hosted 选择随 `legacySelections` 保留，直到用户在对话设置中明确切换到 Apps 策略。

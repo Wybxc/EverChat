@@ -52,12 +52,23 @@ import type {
 import type { ErrorIssue } from '../../shared/errors/descriptor';
 import { AppError, issueOf, problem } from '../../shared/errors/descriptor';
 import type { ChatInput, ProviderConfig } from '../../shared/providers/types';
-import { mergeServerToolActivity, preferredServerWebTools } from '../../shared/tools/server-tools';
+import {
+  canCombineServerAndLocalTools,
+  mergeServerToolActivity,
+  preferredServerWebTools,
+} from '../../shared/tools/server-tools';
 import {
   hostedMcpVendor,
   providerMcpConnections,
   REMOTE_MCP_TOOL,
 } from '../../shared/tools/remote-mcp';
+import {
+  MCP_CALL_TOOL,
+  MCP_DISCOVER_TOOL,
+  providerHostedMcpSupported,
+  type McpCallApproval,
+  type ResolvedMcpApp,
+} from '../../shared/tools/mcp-apps';
 import { callRemoteMcpTool } from '../remote-mcp/client';
 import type { SearchPage } from '../../shared/search/query';
 import { projectShare } from '../../shared/sharing/projection';
@@ -793,6 +804,7 @@ export class Conversation extends DurableObject<Env> {
           this.query('DELETE FROM message_generations WHERE messageId = ?', message.id);
         this.query('DELETE FROM message_images WHERE messageId = ?', message.id);
         this.query('DELETE FROM message_files WHERE messageId = ?', message.id);
+        this.query('DELETE FROM message_app_refs WHERE messageId = ?', message.id);
         this.progress.erase(message.id);
         this.inputReceipts.erase(message.id);
         const tool = this.toolRequest(message.id);
@@ -1027,6 +1039,7 @@ export class Conversation extends DurableObject<Env> {
         input.fileInputModes ?? null,
         input.materialBindings ?? null,
         input.tools ?? null,
+        input.appRefs ?? null,
       ]);
       const duplicate = () => {
         const existing = this.query<{ fingerprint: string; result: string }>(
@@ -1194,12 +1207,13 @@ export class Conversation extends DurableObject<Env> {
         };
       const settings = settingsForWeb ?? input.settings ?? this.messages.settings();
       let generationConfig: ProviderConfig;
+      let effectiveAppIds: string[] = [];
       try {
         generationConfig = applyConversationSettings({ ...config, webTools: webService }, settings);
-        if (settings.remoteMcp?.length) {
-          generationConfig.remoteMcp = await this.env.LIBRARY.getByName(
-            'personal',
-          ).resolveRemoteMcp(settings.remoteMcp);
+        const library = this.env.LIBRARY.getByName('personal');
+        const legacySelections = settings.mcp.legacySelections ?? [];
+        if (legacySelections.length) {
+          generationConfig.remoteMcp = await library.resolveRemoteMcp(legacySelections);
           if (generationConfig.remoteMcp.some(({ executor }) => executor !== 'provider'))
             assertWebToolSupport(generationConfig.modelMetadata, [REMOTE_MCP_TOOL]);
           const hosted = providerMcpConnections(generationConfig);
@@ -1211,6 +1225,46 @@ export class Conversation extends DurableObject<Env> {
                 hosted.some((connection) => connection.tools.some((tool) => !tool.readOnly))))
           )
             throw new AppError(problem('TOOL_INVALID'), '当前供应商不能托管所选的远程 MCP 工具。');
+        } else if (settings.mcp.enabled) {
+          const resolved = await library.resolveMcpApps(settings.mcp, input.appRefs ?? []);
+          effectiveAppIds = resolved.map((app) => app.id);
+          const localApps = resolved.filter((app) => app.executor === 'everchat');
+          const providerApps = resolved.filter((app) => app.executor === 'provider');
+          if (localApps.length) {
+            if (nativeWeb.length && !canCombineServerAndLocalTools(generationConfig))
+              throw new AppError(
+                problem('TOOL_INVALID'),
+                '当前模型不能同时使用内置联网工具和远程应用。',
+              );
+            generationConfig.mcpApps = localApps;
+            assertWebToolSupport(generationConfig.modelMetadata, [
+              MCP_DISCOVER_TOOL,
+              MCP_CALL_TOOL,
+            ]);
+          }
+          if (providerApps.length) {
+            const vendor = hostedMcpVendor(generationConfig);
+            if (
+              !vendor ||
+              providerApps.some(
+                (app) =>
+                  !providerHostedMcpSupported(vendor, app.permission, app.providerTools ?? []),
+              )
+            )
+              throw new AppError(
+                problem('TOOL_INVALID'),
+                '当前模型供应商不能托管这些远程 MCP 工具或权限策略。',
+              );
+            generationConfig.remoteMcp = providerApps.map((app) => ({
+              id: app.id,
+              revision: app.revision,
+              name: app.name,
+              endpoint: app.endpoint,
+              tools: app.providerTools ?? [],
+              executor: 'provider' as const,
+              permission: app.permission,
+            }));
+          }
         }
         if (
           generationConfig.serverTools?.some(({ tool }) => tool === 'tool-search') &&
@@ -1320,6 +1374,7 @@ export class Conversation extends DurableObject<Env> {
         ...(automatic?.context ?? []),
       ]);
       if (pinned) return pinned;
+      const appRefs = (input.appRefs ?? []).filter((id) => effectiveAppIds.includes(id));
       const user: Message = parent ?? {
         id: userId,
         role: 'user',
@@ -1330,6 +1385,7 @@ export class Conversation extends DurableObject<Env> {
         parentId: userParentId,
         revisionOf: original?.id ?? null,
         error: null,
+        ...(appRefs.length ? { appRefs } : {}),
       };
       const assistant: Message = {
         id: crypto.randomUUID(),
@@ -1379,6 +1435,7 @@ export class Conversation extends DurableObject<Env> {
         ...(webTools ?? []),
         ...(hasOnDemandFiles(context) ? ATTACHMENT_TOOL_NAMES : []),
         ...(generationConfig.remoteMcp?.length ? [REMOTE_MCP_TOOL] : []),
+        ...(generationConfig.mcpApps?.length ? [MCP_DISCOVER_TOOL, MCP_CALL_TOOL] : []),
       ];
       if (enabledTools.length || needsServerToolRounds(generationConfig))
         this.query(
@@ -1936,7 +1993,28 @@ export class Conversation extends DurableObject<Env> {
       existing = this.activeTools.get(key);
     if (existing) return existing.result;
     const candidate = this.tools.publicCalls(state.runId).find((item) => item.call.id === callId);
-    if (candidate?.state === 'approval') return { ...state, approvalPending: true };
+    if (candidate?.state === 'approval') return { ...state, approvalPending: true as const };
+    if (candidate?.call.name === MCP_DISCOVER_TOOL && !candidate.call.invalid) {
+      const call = candidate.call;
+      if (!this.ctx.storage.transactionSync(() => this.tools.claimTool(taskId, callId)))
+        return this.toolTaskState(taskId);
+      const abort = new AbortController();
+      const result = this.runMcpDiscover(state, call).finally(() => this.activeTools.delete(key));
+      this.activeTools.set(key, { abort, result });
+      return result;
+    }
+    if (candidate?.call.name === MCP_CALL_TOOL && !candidate.call.invalid) {
+      const call = candidate.call;
+      const abort = new AbortController();
+      let timer: ReturnType<typeof setTimeout>;
+      const result = this.runMcpCall(state, call, abort.signal).finally(() => {
+        clearTimeout(timer);
+        this.activeTools.delete(key);
+      });
+      timer = setTimeout(() => abort.abort(), Math.max(1, state.deadline - Date.now()));
+      this.activeTools.set(key, { abort, result });
+      return result;
+    }
     if (candidate?.call.name === REMOTE_MCP_TOOL && !candidate.call.invalid) {
       const call = candidate.call;
       if (call.hosted) return state;
@@ -2091,6 +2169,169 @@ export class Conversation extends DurableObject<Env> {
     this.activeTools.set(key, { abort, result });
     return result;
   }
+  private completeMcpTool(taskId: string, callId: string, outcome: WebToolOutcome) {
+    const current = this.toolTaskState(taskId);
+    if (current.status !== 'active') return current;
+    const update = this.ctx.storage.transactionSync(() => {
+      this.tools.finishTool(taskId, callId, outcome);
+      return this.refreshToolMessage(taskId);
+    });
+    if (update) this.broadcast(update);
+    return this.toolTaskState(taskId);
+  }
+  private async runMcpDiscover(
+    state: ToolTaskState,
+    call: Extract<WebToolCall, { name: typeof MCP_DISCOVER_TOOL }>,
+  ) {
+    const config = JSON.parse(this.run(state.runId)?.config ?? 'null') as ProviderConfig | null;
+    let outcome: WebToolOutcome;
+    try {
+      if (!config?.mcpApps?.length) throw new Error('Missing MCP app authorization');
+      const result = await this.env.LIBRARY.getByName('personal').discoverMcpTools(
+        config.mcpApps,
+        call.input,
+      );
+      outcome = {
+        id: call.id,
+        name: call.name,
+        status: 'completed',
+        sources: [],
+        remoteOutput: JSON.stringify(result),
+      };
+    } catch (error) {
+      outcome = {
+        id: call.id,
+        name: call.name,
+        status: 'failed',
+        error: (error instanceof Error ? error.message : '远程 MCP 发现失败。').slice(0, 500),
+        issue: problem('TOOL_FAILED'),
+      };
+    }
+    const next = this.completeMcpTool(state.id, call.id, outcome);
+    await this.ctx.storage.sync();
+    return next;
+  }
+  private async runMcpCall(
+    state: ToolTaskState,
+    call: Extract<WebToolCall, { name: typeof MCP_CALL_TOOL }>,
+    signal: AbortSignal,
+  ): Promise<ToolTaskState & { approvalPending?: true }> {
+    const key = `${state.id}:${call.id}`;
+    const currentCall = this.tools
+      .publicCalls(state.runId)
+      .find((item) => item.call.id === call.id);
+    if (currentCall?.state === 'approval') return { ...state, approvalPending: true as const };
+    if (currentCall?.state !== 'queued') return this.toolTaskState(state.id);
+    const config = JSON.parse(this.run(state.runId)?.config ?? 'null') as ProviderConfig | null;
+    const snapshot = config?.mcpApps?.find((app) => app.id === call.input.app);
+    if (!snapshot) {
+      const next = this.completeMcpTool(state.id, call.id, {
+        id: call.id,
+        name: call.name,
+        status: 'failed',
+        error: '应用未在本轮授权范围内。',
+        issue: problem('TOOL_INVALID'),
+      });
+      await this.ctx.storage.sync();
+      return next;
+    }
+    let authorization;
+    try {
+      authorization = await this.env.LIBRARY.getByName('personal').prepareMcpCall(
+        snapshot,
+        call.input,
+        call.approval as McpCallApproval | undefined,
+      );
+    } catch (error) {
+      const next = this.completeMcpTool(state.id, call.id, {
+        id: call.id,
+        name: call.name,
+        status: 'failed',
+        error: (error instanceof Error ? error.message : '远程 MCP 调用无法授权。').slice(0, 500),
+        issue: problem('TOOL_INVALID'),
+      });
+      await this.ctx.storage.sync();
+      return next;
+    }
+    if (authorization.status === 'approval_required') {
+      const update = this.ctx.storage.transactionSync(() => {
+        this.tools.requireApproval(state.id, call.id, authorization.approval);
+        return this.refreshToolMessage(state.id);
+      });
+      if (update) this.broadcast(update);
+      await this.ctx.storage.sync();
+      return { ...this.toolTaskState(state.id), approvalPending: true as const };
+    }
+    if (!this.ctx.storage.transactionSync(() => this.tools.claimTool(state.id, call.id)))
+      return this.toolTaskState(state.id);
+    const usageId = `mcp-app:${createHash('sha256')
+      .update(JSON.stringify([this.run(state.runId)!.conversationId, state.id, call.id]))
+      .digest('hex')}`;
+    let outcome: WebToolOutcome;
+    try {
+      await this.accounting.start(
+        {
+          id: usageId,
+          taskId: state.runId,
+          conversationId: this.run(state.runId)!.conversationId,
+          messageId: state.messageId,
+          kind: 'remote_mcp',
+        },
+        {
+          providerId: snapshot.id,
+          providerName: snapshot.name,
+          protocol: 'mcp',
+          model: call.input.tool,
+          modelName: call.input.tool,
+        },
+      );
+      await this.ctx.storage.sync();
+      signal.throwIfAborted();
+      const result = await callRemoteMcpTool(
+        { endpoint: authorization.endpoint, token: authorization.token },
+        call.input.tool,
+        call.input.arguments,
+        signal,
+      );
+      outcome = result.isError
+        ? {
+            id: call.id,
+            name: call.name,
+            status: 'failed',
+            error: '远程 MCP 服务返回了工具错误。',
+            issue: problem('TOOL_FAILED'),
+          }
+        : {
+            id: call.id,
+            name: call.name,
+            status: 'completed',
+            sources: [],
+            remoteOutput: result.output,
+          };
+    } catch {
+      outcome = {
+        id: call.id,
+        name: call.name,
+        status: 'failed',
+        error: '未收到远程 MCP 调用结果。服务端可能已经执行，请先核实。',
+        issue: problem('TOOL_FAILED'),
+      };
+    }
+    const next = this.ctx.storage.transactionSync(() => {
+      this.accounting.finish(usageId, {
+        status: signal.aborted ? 'cancelled' : outcome.status,
+        usage: {},
+        usageIsFinal: outcome.status === 'completed',
+      });
+      if (this.tools.state(state.id).status !== 'active') return null;
+      this.tools.finishTool(state.id, call.id, outcome);
+      return this.refreshToolMessage(state.id);
+    });
+    if (next) this.broadcast(next);
+    this.ctx.waitUntil(this.accounting.deliver().finally(() => this.scheduleAlarm()));
+    await this.ctx.storage.sync();
+    return this.toolTaskState(state.id);
+  }
   private async runRemoteTool(
     state: ToolTaskState,
     call: Extract<WebToolCall, { name: typeof REMOTE_MCP_TOOL }>,
@@ -2183,10 +2424,24 @@ export class Conversation extends DurableObject<Env> {
     messageId: string,
     callId: string,
     approve: boolean,
+    remember = false,
   ) {
     const request = this.toolRequest(messageId);
     if (!request || this.deletedAt)
       throw new AppError(problem('NOT_FOUND'), '找不到待确认的调用。');
+    if (approve && remember) {
+      const state = this.tools.state(request.rootId);
+      const call = this.tools
+        .publicCalls(state.runId)
+        .find((item) => item.call.id === callId)?.call;
+      if (call && !('invalid' in call) && call.name === MCP_CALL_TOOL && call.approval) {
+        const config = JSON.parse(this.run(state.runId)?.config ?? 'null') as ProviderConfig | null;
+        const snapshot = config?.mcpApps?.find((app) => app.id === call.approval!.appId);
+        if (!snapshot)
+          throw new AppError(problem('TOOL_INVALID'), '应用快照已失效，请重新发送消息。');
+        await this.env.LIBRARY.getByName('personal').grantMcpTool(snapshot, call.approval);
+      }
+    }
     const { reference, change } = this.ctx.storage.transactionSync(() => ({
       reference: this.tools.decideRemoteCall(request.rootId, callId, approve),
       change: this.refreshToolMessage(request.rootId, conversationId),

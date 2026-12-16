@@ -31,6 +31,7 @@ export const MIGRATION_TABLES: Record<StoreKind, string[]> = {
     'conversation_settings',
     'runs',
     'message_web_tools',
+    'message_app_refs',
     'attachment_tool_jobs',
     'conversation_state',
     'message_versions',

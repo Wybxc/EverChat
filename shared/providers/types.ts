@@ -8,6 +8,7 @@ import type {
   TestedServerTools,
 } from '../tools/server-tools';
 import type { ResolvedRemoteMcp } from '../tools/remote-mcp';
+import type { ResolvedMcpApp } from '../tools/mcp-apps';
 import type {
   ChatModel,
   ProviderModel,
@@ -61,6 +62,8 @@ export interface ProviderConfig {
   testedServerTools?: TestedServerTools;
   serverToolCallLimit?: number;
   remoteMcp?: ResolvedRemoteMcp[];
+  /** Effective new-style MCP Apps pinned at acceptance; provider-hosted apps use remoteMcp. */
+  mcpApps?: ResolvedMcpApp[];
   /** Internal MCP permission pinned at acceptance, never a supplier parameter. */
   receiptSystemPrompt?: boolean;
 }

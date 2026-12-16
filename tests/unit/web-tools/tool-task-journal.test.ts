@@ -943,3 +943,150 @@ test('completed task history beyond the old quota preserves idempotency without 
   assert.equal(write((j) => j.create(first, config)).status, 'cancelled');
   assert.equal(journal.state(first.id).status, 'cancelled');
 });
+
+test('mcp_call waits for runtime approval, supports denial, and keeps public tasks valid', (t) => {
+  const { write, begin, reader } = database(t),
+    appId = crypto.randomUUID(),
+    configured = {
+      ...config,
+      mcpApps: [
+        {
+          id: appId,
+          revision: crypto.randomUUID(),
+          catalogRevision: 'c'.repeat(64),
+          policyHash: 'd'.repeat(64),
+          toolCount: 1,
+          name: 'Notes',
+          description: 'Notes app',
+          endpoint: 'https://notes.example.org/mcp',
+          availability: 'auto' as const,
+          permission: 'ask' as const,
+          executor: 'everchat' as const,
+        },
+      ],
+    };
+  const input = begin(start({ enabled: ['mcp_call'] }), configured);
+  const mcpCall: WebToolCall = {
+    id: 'mcp-call-0',
+    name: 'mcp_call',
+    input: { app: appId, tool: 'read_note', arguments: { id: '1' } },
+  };
+  write((j) => j.claimModel(input.runId));
+  write((j) => j.saveTurn(input.runId, turn([mcpCall]), configured));
+  assert.equal(reader().publicTask(input.id).calls[0].state, 'queued');
+  assert.equal(reader().publicTask(input.id).calls[0].call.name, 'mcp_call');
+  const approval = {
+    appId,
+    appName: 'Notes',
+    endpoint: 'https://notes.example.org/mcp',
+    tool: 'read_note',
+    title: 'Read note',
+    definitionHash: 'e'.repeat(64),
+    catalogRevision: 'c'.repeat(64),
+    policyHash: 'd'.repeat(64),
+  };
+  write((j) => j.requireApproval(input.id, mcpCall.id, approval));
+  const pending = reader().publicTask(input.id);
+  assert.equal(pending.calls[0].state, 'approval');
+  assert.equal(v.is(publicToolTaskSchema, pending), true);
+  write((j) => j.decideRemoteCall(input.id, mcpCall.id, true));
+  assert.equal(reader().publicTask(input.id).calls[0].state, 'queued');
+  assert.equal(
+    write((j) => j.claimTool(input.id, mcpCall.id)),
+    true,
+  );
+  write((j) => j.stop(input.id, 'cancelled'));
+
+  const deniedInput = begin(start({ enabled: ['mcp_call'] }), configured);
+  write((j) => j.claimModel(deniedInput.runId));
+  write((j) => j.saveTurn(deniedInput.runId, turn([mcpCall]), configured));
+  write((j) => j.requireApproval(deniedInput.id, mcpCall.id, approval));
+  write((j) => j.decideRemoteCall(deniedInput.id, mcpCall.id, false));
+  assert.equal(reader().publicTask(deniedInput.id).calls[0].state, 'failed');
+  assert.equal(reader().publicTask(deniedInput.id).calls[0].result?.status, 'failed');
+  assert.equal(
+    write((j) => j.claimTool(deniedInput.id, mcpCall.id)),
+    false,
+  );
+  write((j) => j.stop(deniedInput.id, 'cancelled'));
+});
+
+test('mcp_discover calls are validated as normal queued tool calls', (t) => {
+  const { write, begin, reader } = database(t),
+    configured = {
+      ...config,
+      mcpApps: [
+        {
+          id: crypto.randomUUID(),
+          revision: crypto.randomUUID(),
+          catalogRevision: 'c'.repeat(64),
+          policyHash: 'd'.repeat(64),
+          toolCount: 1,
+          name: 'Notes',
+          description: 'Notes app',
+          endpoint: 'https://notes.example.org/mcp',
+          availability: 'auto' as const,
+          permission: 'ask' as const,
+          executor: 'everchat' as const,
+        },
+      ],
+    },
+    input = begin(start({ enabled: ['mcp_discover'] }), configured),
+    discoverCall: WebToolCall = {
+      id: 'mcp-discover-0',
+      name: 'mcp_discover',
+      input: { query: 'notes' },
+    };
+  write((j) => j.claimModel(input.runId));
+  write((j) => j.saveTurn(input.runId, turn([discoverCall]), configured));
+  const task = reader().publicTask(input.id);
+  assert.equal(task.calls[0].state, 'queued');
+  assert.equal(v.is(publicToolTaskSchema, task), true);
+  assert.equal(
+    write((j) => j.claimTool(input.id, discoverCall.id)),
+    true,
+  );
+  write((j) =>
+    j.finishTool(input.id, discoverCall.id, {
+      id: discoverCall.id,
+      name: discoverCall.name,
+      status: 'completed',
+      sources: [],
+      remoteOutput: JSON.stringify({ apps: [], truncated: false }),
+    }),
+  );
+  assert.equal(reader().publicTask(input.id).calls[0].state, 'completed');
+  write((j) => j.stop(input.id, 'cancelled'));
+});
+
+test('provider tool parsing accepts generic MCP discovery and call shapes without approval injection', async (t) => {
+  const { begin, save, reader } = database(t);
+  const input = begin(start({ enabled: ['mcp_discover', 'mcp_call'] }));
+  const value = await collectProviderToolTurn(
+    config,
+    ['mcp_discover', 'mcp_call'],
+    fragmentedToolBody(
+      toolStream('openai-chat', {
+        calls: [
+          { name: 'mcp_discover', input: '{"query":"notes"}' },
+          {
+            name: 'mcp_call',
+            input:
+              '{"app":"00000000-0000-4000-8000-000000000001","tool":"read_note","arguments":{"id":"1"}}',
+          },
+        ],
+      }),
+    ),
+    new AbortController().signal,
+  );
+  save(input, value);
+  const calls = reader().publicTask(input.id).calls;
+  assert.deepEqual(
+    calls.map(({ call, state }) => [call.name, state, 'approval' in call ? call.approval : null]),
+    [
+      ['mcp_discover', 'queued', null],
+      ['mcp_call', 'queued', null],
+    ],
+  );
+  assert.equal(v.is(publicToolTaskSchema, reader().publicTask(input.id)), true);
+});

@@ -18,9 +18,13 @@ EverChat 按供应商地址、接口和模型提供目录。刷新 Claude 模型
 
 开启聊天输入栏的「联网搜索」后，EverChat 优先启用当前模型可用的原生网页搜索和读取工具。原生工具不可用或与当前会话的工具配置不兼容时，使用「联网」设置中配置的服务。一次发送使用一种联网方式，原生调用按供应商用量计费。Claude 可以在使用供应商工具的同时调用 EverChat 附件工具。供应商暂停时，EverChat 续接已确认的模型轮次，最多续接三次。
 
-在「工具 → 远程 MCP」可添加 Streamable HTTP 服务。保存连接后读取工具目录，再为当前对话选择具体工具。EverChat 直接执行时，Bearer 令牌只发送给保存的服务地址。服务端明确声明为只读的工具可直接执行。其余调用会展示目标地址和参数，由用户逐次允许或拒绝。
+在「设置 → Apps」可添加 Streamable HTTP 服务。管理页集中配置名称、用途描述、地址和 Bearer 令牌，保存后自动发现工具目录并缓存；调用方式分为「自动发现」「仅显式调用」和「禁用（保留连接）」，操作权限分为「每次询问」「允许只读操作」和「允许所有操作」。旧的对话级连接管理已移除，现有对话通过停机离线迁移保留原来的固定工具白名单，并在用户主动点击「切换到 Apps 策略」前不会获得全局 App。
 
-OpenAI Responses 和 Claude 可以作为 MCP 执行方。选择「模型供应商」后，供应商会收到该连接的凭据和模型工具输入。OpenAI 的托管调用逐次确认，审批随当前对话续接。Claude 托管限服务端声明为只读的工具，启用工具搜索后由 Claude 按需加载已选工具。[OpenAI MCP](https://developers.openai.com/api/docs/guides/tools-connectors-mcp) · [Claude MCP](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector)
+新对话默认由 EverChat 执行远程应用：模型只看到有界的 App 清单和 `mcp_discover` / `mcp_call` 两个通用工具；`mcp_discover` 使用本地工具目录按关键词返回匹配工具及参数 Schema，`mcp_call` 再按 App、工具和参数执行。不会把全部工具定义注入普通聊天，也不使用向量检索或独立路由模型。Bearer 令牌只发送给保存的远程 MCP 地址；工具内容属于不可信资料。输入栏的 Apps 选择器和消息上的应用引用会以结构化 `appRefs` 记录，不会通过解析普通 `@` 文本猜测权限。
+
+服务端 `readOnlyHint` 只作为提示：`ask` 下所有工具都需要确认，`read-only` 仅自动允许声明为只读的工具，`allow-all` 才自动允许全部工具；可在审批卡选择「始终允许此工具」保存按工具、定义指纹绑定的长期授权。工具目录、连接凭据或权限/执行方变化会使旧授权和运行中的快照失效，需要重新发送消息或重新授权。
+
+高级设置可把某个 App 改为供应商托管：必须预先固定工具子集并明确同意把 MCP 令牌发送给模型供应商。OpenAI Responses 仍通过托管审批逐次确认；Claude 托管仅支持自动允许策略（`allow-all`，或 `read-only` 且所选工具全部声明只读）。供应商能力、权限模式或连接凭据变化后会在提交时重新校验。[OpenAI MCP](https://developers.openai.com/api/docs/guides/tools-connectors-mcp) · [Claude MCP](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector)
 
 用量详情显示供应商报告或流中观察到的调用。模型价格和已知的独立工具费分别计量。Google 分层计费、OpenRouter 搜索引擎费率和沙箱运行时长没有可通用的换算规则，界面将相应估算标为部分计价。
 

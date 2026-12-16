@@ -391,3 +391,59 @@ test('failed offline conversions roll back all changes and leave the source inta
     db.close();
   }
 });
+
+test('schema 7 to 8 migrates legacy MCP selections into explicit App policy and creates message_app_refs', async () => {
+  for (const legacy of [
+    [
+      {
+        id: crypto.randomUUID(),
+        revision: crypto.randomUUID(),
+        executor: 'provider' as const,
+        tools: ['read_note'],
+      },
+    ],
+    [],
+  ]) {
+    const local = new DatabaseSync(':memory:'),
+      remote = new DatabaseSync(':memory:');
+    try {
+      for (const db of [local, remote]) {
+        initializeConversation(storage(db).sql, false);
+        db.exec("UPDATE conversation_state SET epoch='schema-8-fixture'");
+        db.exec('DROP TABLE message_app_refs');
+        db.exec('UPDATE storage_schema SET version=7');
+        const settings = structuredClone(DEFAULT_CONVERSATION_SETTINGS) as unknown as Record<
+          string,
+          unknown
+        >;
+        delete settings.mcp;
+        if (legacy.length) settings.remoteMcp = legacy;
+        else delete settings.remoteMcp;
+        db.prepare('INSERT INTO conversation_settings VALUES (1,?)').run(JSON.stringify(settings));
+      }
+      const patch = await migrateStorage(local, 'conversation');
+      for (const statement of patch)
+        remote.prepare(statement.sql).run(...statement.args.map(decodeValue));
+      assert.deepEqual(snapshot(remote), snapshot(local));
+      assert.equal(
+        remote.prepare('SELECT version FROM storage_schema').get()!.version,
+        STORAGE_SCHEMA_VERSION,
+      );
+      const migrated = JSON.parse(
+        String(remote.prepare('SELECT payload FROM conversation_settings').get()!.payload),
+      ) as Record<string, any>;
+      assert.equal('remoteMcp' in migrated, false);
+      if (legacy.length) {
+        assert.equal(migrated.mcp.enabled, true);
+        assert.deepEqual(migrated.mcp.legacySelections, legacy);
+      } else {
+        assert.equal(migrated.mcp.enabled, false);
+        assert.deepEqual(migrated.mcp.appOverrides, {});
+      }
+      assert.equal(remote.prepare('SELECT COUNT(*) AS n FROM message_app_refs').get()!.n, 0);
+    } finally {
+      local.close();
+      remote.close();
+    }
+  }
+});

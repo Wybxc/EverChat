@@ -16,6 +16,14 @@ import { remoteMcpApprovalSchema } from '../../shared/tools/remote-mcp';
 
 const submitSchema = v.object({
   requestId: uuidSchema,
+  appRefs: v.optional(
+    v.pipe(
+      v.array(uuidSchema),
+      v.minLength(1),
+      v.maxLength(4),
+      v.check((ids) => new Set(ids).size === ids.length),
+    ),
+  ),
   content: v.optional(v.string()),
   fileInputModes: v.optional(v.record(uuidSchema, v.picklist(['auto', 'inline', 'on_demand']))),
   fileSelections: v.optional(v.record(uuidSchema, documentRangesSchema)),
@@ -287,6 +295,7 @@ export function registerConversationRoutes(app: ApiRouter) {
         message,
         callId,
         decision.approve,
+        decision.remember === true,
       );
       return json({ ok: true });
     } catch {

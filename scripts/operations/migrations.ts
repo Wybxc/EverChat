@@ -67,6 +67,7 @@ export async function migrateStorage(db: DatabaseSync, kind: StoreKind): Promise
         version !== 4 &&
         version !== 5 &&
         version !== 6 &&
+        version !== 7 &&
         version !== STORAGE_SCHEMA_VERSION
       )
         throw new Error(`Unsupported storage schema version: ${version}`);
@@ -105,15 +106,26 @@ export async function migrateStorage(db: DatabaseSync, kind: StoreKind): Promise
       assert.equal(oldActive, 0, '旧版流任务仍在进行，请在旧版本完成或停止后重新备份迁移。');
       if (exists('conversation_settings')) {
         for (const row of db.prepare('SELECT id,payload FROM conversation_settings').all()) {
-          const value = JSON.parse(String(row.payload));
+          const value = JSON.parse(String(row.payload)) as Record<string, unknown>;
+          let changed = false;
           if ('useSummaries' in value) {
             delete value.useSummaries;
+            changed = true;
+          }
+          if ('remoteMcp' in value || !('mcp' in value)) {
+            const legacy = Array.isArray(value.remoteMcp) ? value.remoteMcp : [];
+            delete value.remoteMcp;
+            value.mcp = legacy.length
+              ? { enabled: true, appOverrides: {}, legacySelections: legacy }
+              : { enabled: false, appOverrides: {} };
+            changed = true;
+          }
+          if (changed)
             query(
               'UPDATE conversation_settings SET payload=? WHERE id=?',
               JSON.stringify(value),
               row.id as number,
             );
-          }
         }
       }
       if (exists('tool_stream_commits')) query('DROP TABLE tool_stream_commits');

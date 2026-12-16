@@ -42,8 +42,7 @@ import { PromptPresetPicker } from '../presets/PromptPresets';
 import { useWebToolSettings } from '../web-tools/web-tool-settings';
 import { writeChatCache as write } from './cache';
 import { ProviderTools } from './ProviderTools';
-import { RemoteMcpControls } from './RemoteMcpControls';
-import { hostedMcpVendor } from '../../../shared/tools/remote-mcp';
+import { ConversationMcpOverrides } from './ConversationMcpOverrides';
 import {
   preferredServerWebTools,
   type ServerToolProbeKind,
@@ -574,18 +573,17 @@ export function ConversationSettingsDialog({
                   model={model}
                   open={open && tab === 'tools'}
                   hostedMcp={Boolean(
-                    settings.remoteMcp?.some((entry) => entry.executor === 'provider'),
+                    settings.mcp.legacySelections?.some((entry) => entry.executor === 'provider'),
                   )}
                   settings={settings.serverTools}
                   onChange={(serverTools) => update({ serverTools })}
                   onVerified={onServerToolVerified}
                 />
-                <RemoteMcpControls
+                <ConversationMcpOverrides
                   open={open && tab === 'tools'}
                   enabled={localToolsSupported}
-                  hostedVendor={model ? hostedMcpVendor(model) : undefined}
-                  selected={settings.remoteMcp}
-                  onChange={(remoteMcp) => update({ remoteMcp })}
+                  value={settings.mcp}
+                  onChange={(mcp) => update({ mcp })}
                 />
                 {service.isError && !service.data && (
                   <div className="flex items-center gap-2 text-xs">

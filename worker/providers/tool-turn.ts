@@ -36,6 +36,7 @@ import {
   providerMcpConnections,
   REMOTE_MCP_TOOL,
 } from '../../shared/tools/remote-mcp';
+import { MCP_CALL_TOOL, MCP_DISCOVER_TOOL } from '../../shared/tools/mcp-apps';
 import {
   ServerToolReplayCollector,
   validateServerToolReplay,
@@ -519,11 +520,15 @@ export class ProviderToolCollector {
           error:
             part.toolName === REMOTE_MCP_TOOL
               ? '远程 MCP 连接、工具或参数超出本轮授权范围。'
-              : known
-                ? part.toolName === 'web_search'
-                  ? `web_search 仅允许 query 参数：非空字符串，最多 ${this.config.webTools?.provider === 'deepseek' ? '128 个 Unicode 字符' : '500 个字符'}。请修正参数后再调用。`
-                  : 'read_webpage.url 必须是公开 HTTP 或 HTTPS 地址，最多 8192 个字符，不含凭据或自定义端口。请尝试有效来源。'
-                : '该工具未启用。请只使用本轮提供的工具。',
+              : part.toolName === MCP_DISCOVER_TOOL
+                ? 'mcp_discover 仅允许可选的 app 和 query 字符串。'
+                : part.toolName === MCP_CALL_TOOL
+                  ? 'mcp_call 参数无效：请使用已发现的应用、工具和符合 inputSchema 的参数。'
+                  : known
+                    ? part.toolName === 'web_search'
+                      ? `web_search 仅允许 query 参数：非空字符串，最多 ${this.config.webTools?.provider === 'deepseek' ? '128 个 Unicode 字符' : '500 个字符'}。请修正参数后再调用。`
+                      : 'read_webpage.url 必须是公开 HTTP 或 HTTPS 地址，最多 8192 个字符，不含凭据或自定义端口。请尝试有效来源。'
+                    : '该工具未启用。请只使用本轮提供的工具。',
         },
         this.enabled,
       );
