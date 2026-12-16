@@ -191,3 +191,71 @@ test('MCP branch reads label active watermarks and erase deleted text instead of
     f.db.close();
   }
 });
+test('MCP continuation target selection is deterministic across branches and rejects active generations', () => {
+  const f = fixture();
+  try {
+    assert.throws(
+      () => f.history.continueTarget(),
+      (e) => e instanceof McpError && e.detail.code === 'NO_CONTINUABLE_ANSWER',
+    );
+    const question = f.add('user', '问题'),
+      answer = f.add('assistant', '回答', question);
+    assert.deepEqual(f.history.continueTarget(), {
+      parentId: answer,
+      modelId: 'gemini-test',
+      providerId: null,
+    });
+    assert.equal(f.history.resolveHead('latest_completed').headId, answer);
+    const sibling = f.add('assistant', '另一个分支回答', question);
+    assert.throws(
+      () => f.history.continueTarget(),
+      (e) =>
+        e instanceof McpError &&
+        e.detail.code === 'BRANCH_AMBIGUOUS' &&
+        e.detail.branches?.length === 2,
+    );
+    assert.equal(f.history.continueTarget('latest_completed').parentId, sibling);
+    assert.equal(f.history.resolveHead('latest_completed').headId, sibling);
+    f.add('assistant', '正在生成', sibling, 'running');
+    assert.throws(
+      () => f.history.continueTarget('latest_completed'),
+      (e) => e instanceof McpError && e.detail.code === 'CONVERSATION_BUSY',
+    );
+  } finally {
+    f.db.close();
+  }
+});
+test('MCP branch reads accept explicit larger text budgets without losing content', () => {
+  const f = fixture();
+  try {
+    const question = f.add('user', '长正文'),
+      text = '正文😀'.repeat(2000),
+      answer = f.add('assistant', text, question);
+    const records: HistoryRecord[] = [];
+    let position: HistoryPosition | undefined, snapshot: HistorySnapshot | undefined;
+    do {
+      const page = f.history.read('conversation', answer, {
+        snapshot,
+        position,
+        includeReasoning: false,
+        includeTools: false,
+        includeActive: false,
+        maxBytes: 24 * 1024,
+        maxRecords: 32,
+        maxTextChars: 4096,
+      });
+      records.push(...page.records);
+      snapshot = page.snapshot;
+      position = page.position ?? undefined;
+    } while (position);
+    assert.equal(
+      records
+        .filter((r) => r.kind === 'text' && r.channel === 'content' && r.messageId === answer)
+        .map((r) => (r.kind === 'text' ? r.text : ''))
+        .join(''),
+      text,
+    );
+  } finally {
+    f.db.close();
+  }
+});

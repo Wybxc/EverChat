@@ -7,6 +7,8 @@ import {
   McpError,
   type ChatArguments,
   type GetArguments,
+  type ModelsListArguments,
+  type CancelResult,
   type McpFailure,
   type RunResult,
   type ContextGetArguments,
@@ -44,6 +46,38 @@ function unwrap<T>(result: { value: T } | { error: McpFailure }): T {
   if ('error' in result) throw new McpError(result.error);
   return result.value;
 }
+type ResultInput = {
+  runRef: string;
+  waitMs: number;
+  maxOutputChars: number;
+  outputCursor?: string;
+  includeReasoning?: boolean;
+  reasoningCursor?: string;
+};
+type RunStatus = RunResult['status'];
+const emptyUsage = {
+  inputTokens: null,
+  outputTokens: null,
+  totalTokens: null,
+  completeness: 'unknown' as const,
+  finalized: false,
+};
+function summarizeUsage(usage: ReturnType<typeof mcpUsage>) {
+  return {
+    inputTokens: usage.inputTokens,
+    outputTokens: usage.outputTokens,
+    totalTokens: usage.totalTokens,
+    completeness: usage.completeness,
+    finalized: usage.finalized,
+  };
+}
+function statusFromState(state: { status: string; interrupted: boolean }): RunStatus {
+  return state.status === 'queued'
+    ? 'accepted'
+    : state.status === 'completed' && state.interrupted
+      ? 'interrupted'
+      : (state.status as RunStatus);
+}
 export class McpChatService {
   readonly history: McpHistoryService;
   private readonly principal: string;
@@ -57,8 +91,8 @@ export class McpChatService {
     this.history = new McpHistoryService(env, this.principal);
     this.library = env.LIBRARY.getByName('personal');
   }
-  async models() {
-    return unwrap(await this.library.mcpCatalog());
+  async models(input: ModelsListArguments = {}) {
+    return unwrap(await this.library.mcpCatalog(input));
   }
   async filesPrepare(input: AttachmentsPrepareArguments) {
     return unwrap<AttachmentsResult>(await this.library.mcpFilesPrepare(this.principal, input));
@@ -122,8 +156,8 @@ export class McpChatService {
       record = await this.reconcile(record);
       if (record.prepared) {
         const sourceId = prepared.input.continueOf ?? prepared.input.parentId;
-        if (input.continuation && sourceId) {
-          const parent = await conversation.mcpStatus(sourceId);
+        if ((input.continuation || input.conversationRef) && sourceId) {
+          const parent = await conversation.mcpRunState(sourceId);
           if (
             !parent ||
             (prepared.input.continueOf
@@ -136,10 +170,12 @@ export class McpChatService {
               message: 'Wait for a completed or retained interrupted answer before continuing.',
               stage: 'admission',
               retryable: false,
+              hint: 'Call everchat_run_get on the parent run until it reaches a completed or retained interrupted state.',
             });
             return this.result(record, {
               runRef: this.ref(record),
               waitMs: 0,
+              maxOutputChars: input.maxOutputChars,
               includeReasoning: false,
             });
           }
@@ -162,6 +198,11 @@ export class McpChatService {
                 stage: accepted.stage ?? 'admission',
                 retryable: accepted.issue?.code === 'CONVERSATION_BUSY',
                 httpStatus: accepted.status,
+                ...(accepted.issue?.code === 'CONVERSATION_BUSY'
+                  ? {
+                      hint: 'Wait for the active run with everchat_run_get, or start a separate conversation for parallel work.',
+                    }
+                  : {}),
               }
             : { runId: accepted.runId, userId: accepted.userId, assistantId: accepted.assistantId },
         );
@@ -171,6 +212,7 @@ export class McpChatService {
     return this.result(record, {
       runRef: this.ref(record),
       waitMs: input.waitMs,
+      maxOutputChars: input.maxOutputChars,
       includeReasoning: false,
     });
   }
@@ -190,6 +232,7 @@ export class McpChatService {
       exclusions: [],
       text: null,
       textUnit: null,
+      providerResponse: state?.providerResponse ?? null,
       hasMore: false,
       nextCursor: null,
     };
@@ -445,12 +488,16 @@ export class McpChatService {
           : null,
     };
   }
-  async cancel(runRef: string) {
+  async cancel(runRef: string): Promise<CancelResult> {
     let record = await this.owned(runRef);
+    const conversation = this.env.CONVERSATIONS.getByName(record.conversationId);
+    const base = {
+      runRef,
+      conversationId: record.conversationId,
+      conversationRef: encodeRef('conversation1', [record.conversationId]),
+    };
     if (!record.failure) {
-      const accepted = await this.env.CONVERSATIONS.getByName(
-        record.conversationId,
-      ).mcpCancelSubmission(record.requestId);
+      const accepted = await conversation.mcpCancelSubmission(record.requestId);
       record = await this.finish(
         record,
         'error' in accepted
@@ -463,30 +510,55 @@ export class McpChatService {
           : { runId: accepted.runId, assistantId: accepted.assistantId, userId: accepted.userId },
       );
     }
-    return this.result(record, { runRef, waitMs: 0, includeReasoning: false });
+    if (record.failure) {
+      const status: RunStatus = record.failure.code === 'CANCELLED' ? 'cancelled' : 'failed';
+      return {
+        ...base,
+        status,
+        cancellation: status === 'cancelled' ? 'cancelled' : 'already_terminal',
+        ...(status === 'cancelled'
+          ? { hint: 'Saved output remains available through everchat_run_get.' }
+          : { hint: 'The run already failed; call everchat_run_get for its saved output.' }),
+      };
+    }
+    const state = await conversation.mcpRunState(record.submission!.assistantId);
+    if (!state) fail('RUN_NOT_FOUND', 'The answer was deleted or is unavailable.', 'retrieval');
+    const status = statusFromState(state);
+    return {
+      ...base,
+      status,
+      cancellation:
+        status === 'cancelled'
+          ? 'cancelled'
+          : status === 'running' || status === 'accepted'
+            ? 'requested'
+            : 'already_terminal',
+      hint:
+        status === 'cancelled'
+          ? 'Saved output remains available through everchat_run_get.'
+          : status === 'running' || status === 'accepted'
+            ? 'Cancellation was requested; confirm with everchat_run_get.'
+            : 'The run already reached a terminal state.',
+    };
   }
-  private async result(record: McpRecord, input: GetArguments): Promise<RunResult> {
+  private async result(record: McpRecord, input: ResultInput): Promise<RunResult> {
     const url = new URL(`/c/${record.conversationId}`, this.env.APP_ORIGIN!);
     if (record.submission) url.searchParams.set('branch', record.submission.assistantId);
     const base = {
       runRef: this.ref(record),
       conversationId: record.conversationId,
+      conversationRef: encodeRef('conversation1', [record.conversationId]),
       model: record.model,
       output: {
         text: '',
         hasMore: false,
         resumeCursor: null,
         contentFinal: false,
-        consistency: 'durable' as const,
-        persistedAt: null,
-        revision: null,
       },
       completion: null,
       progress: null,
-      context: unavailableContext,
-      providerResponse: null,
       pollAfterMs: 2000,
-      usage: mcpUsage({}, undefined, undefined, 0, false, false),
+      usage: emptyUsage,
       url: url.href,
     };
     if (record.failure)
@@ -496,7 +568,7 @@ export class McpChatService {
         output: { ...base.output, contentFinal: true },
         completion: readCompletion(record.failure.code === 'CANCELLED' ? 'cancelled' : 'failed'),
         pollAfterMs: 0,
-        usage: mcpUsage({}, undefined, undefined, 0, false, true),
+        usage: { ...emptyUsage, finalized: true },
         error: record.failure,
       };
     if (!record.submission)
@@ -509,38 +581,37 @@ export class McpChatService {
             'Acceptance is not yet confirmed. Retry everchat_chat with the original requestId and input; never create a new requestId for a transport retry.',
           stage: 'submission',
           retryable: true,
+          hint: 'Retry everchat_chat with the same requestId and original arguments; polling alone may not submit the generation.',
         },
       };
     const assistantId = record.submission.assistantId;
     const conversation = this.env.CONVERSATIONS.getByName(record.conversationId);
-    const deadline = Date.now() + input.waitMs;
-    let state = await conversation.mcpStatus(assistantId),
-      delay = 1000;
-    while (
-      state &&
-      (state.status === 'queued' || state.status === 'running') &&
-      Date.now() < deadline &&
-      !this.signal?.aborted
-    ) {
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          this.signal?.removeEventListener('abort', done);
-          resolve();
-        };
-        const timer = setTimeout(done, Math.min(delay, deadline - Date.now()));
-        this.signal?.addEventListener('abort', done, { once: true });
-      });
-      state = await conversation.mcpStatus(assistantId);
-      delay = Math.min(4000, delay * 2);
+    if (input.waitMs > 0) {
+      const deadline = Date.now() + input.waitMs;
+      let delay = 1000;
+      let state = await conversation.mcpRunState(assistantId);
+      while (
+        state &&
+        (state.status === 'queued' || state.status === 'running') &&
+        Date.now() < deadline &&
+        !this.signal?.aborted
+      ) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            this.signal?.removeEventListener('abort', done);
+            resolve();
+          };
+          const timer = setTimeout(done, Math.min(delay, deadline - Date.now()));
+          this.signal?.addEventListener('abort', done, { once: true });
+        });
+        state = await conversation.mcpRunState(assistantId);
+        delay = Math.min(4000, delay * 2);
+      }
     }
+    const state = await conversation.mcpStatus(assistantId);
     if (!state) fail('RUN_NOT_FOUND', 'The answer was deleted or is unavailable.', 'retrieval');
-    const status =
-      state.status === 'queued'
-        ? 'accepted'
-        : state.status === 'completed' && state.interrupted
-          ? 'interrupted'
-          : state.status;
+    const status = statusFromState(state);
     const pending = status === 'accepted' || status === 'running';
     const observedAt = Date.now();
     const page = async (channel: 'content' | 'reasoning', cursor?: string) => {
@@ -563,9 +634,17 @@ export class McpChatService {
             'INVALID_CURSOR',
             'This cursor does not belong to the requested output.',
             'retrieval',
+            false,
+            'Read the output again without a cursor to obtain a valid position.',
           );
       }
-      const result = await conversation.mcpPage(assistantId, channel, offset, epoch);
+      const result = await conversation.mcpPage(
+        assistantId,
+        channel,
+        offset,
+        epoch,
+        input.maxOutputChars,
+      );
       if (!result) fail('RUN_NOT_FOUND', 'The answer was deleted or is unavailable.', 'retrieval');
       if ('error' in result) {
         if (result.error === 'output_changed')
@@ -573,11 +652,15 @@ export class McpChatService {
             'OUTPUT_CHANGED',
             'The provider replaced earlier text in this channel. Read it again without a cursor.',
             'retrieval',
+            false,
+            'Read the output again without outputCursor and discard text from earlier pages.',
           );
         fail(
           'INVALID_CURSOR',
           'This cursor is beyond the persisted output or splits a character.',
           'retrieval',
+          false,
+          'Read the output again without a cursor to obtain a valid position.',
         );
       }
       const resumeCursor = encodeRef('page2', [
@@ -592,32 +675,41 @@ export class McpChatService {
         hasMore: result.hasMore,
         resumeCursor,
         contentFinal: !pending,
-        consistency: 'durable' as const,
-        persistedAt: result.persistedAt,
-        revision: result.revision,
         ...(result.hasMore ? { nextCursor: resumeCursor } : {}),
       };
     };
+    let sources: { prompt?: string; answer?: string } | undefined;
+    if (!pending) {
+      const refs = await conversation.mcpSourceRefs(record.conversationId, [
+        record.submission.userId,
+        assistantId,
+      ]);
+      if (refs) {
+        const prompt = refs[record.submission.userId];
+        const answer = status === 'completed' ? refs[assistantId] : undefined;
+        if (prompt || answer)
+          sources = {
+            ...(prompt ? { prompt } : {}),
+            ...(answer ? { answer } : {}),
+          };
+      }
+    }
     return {
       ...base,
       status,
       assistantMessageId: assistantId,
-      usage: state.usage,
-      context: { ...state.context, receiptRef: state.context.steps ? this.ref(record) : null },
-      providerResponse: state.providerResponse,
+      ...(sources ? { sources } : {}),
+      usage: summarizeUsage(state.usage),
       completion: readCompletion(status, state),
       progress: state.progress
         ? {
-            ...state.progress,
-            observedAt,
-            elapsedMs: Math.max(0, observedAt - state.progress.acceptedAt),
-            phaseElapsedMs: Math.max(0, observedAt - state.progress.phaseStartedAt),
+            phase: state.progress.phase,
+            content: { length: state.progress.content.length },
+            reasoning: { length: state.progress.reasoning.length },
             stale: pending && observedAt - state.progress.lastProgressAt >= 60_000,
-            staleAfterMs: 60_000,
           }
         : null,
       pollAfterMs: pending ? 2000 : 0,
-      ...(state.finishReason ? { finishReason: state.finishReason } : {}),
       ...(state.continuedFrom ? { continuedFrom: state.continuedFrom } : {}),
       output: await page('content', input.outputCursor),
       ...(input.includeReasoning

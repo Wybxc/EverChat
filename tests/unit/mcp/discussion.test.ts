@@ -36,21 +36,18 @@ test('discussion snapshots validate exact source versions and quotes, exclude as
     ).run(id, text);
     db.prepare('INSERT OR REPLACE INTO message_versions VALUES (?,?)').run(id, 2);
     const citation = {
-      messageRef: encodeRef('message1', [conversation, id]),
-      revision: 2,
-      sha256: hash(text),
+      sourceRef: encodeRef('source1', [conversation, id, '2']),
     };
     assert.equal(discussionSource(query, id, citation, false).text, text);
     const range = { start: 0, end: 12 },
       quote = text.slice(0, 12);
-    assert.equal(
-      discussionSource(query, id, { ...citation, range, quoteHash: hash(quote) }, false).text,
-      quote,
-    );
+    const ranged = discussionSource(query, id, { ...citation, range }, false);
+    assert.equal(ranged.text, quote);
+    assert.equal(ranged.quoteHash, hash(quote));
     for (const invalid of [
-      { ...citation, revision: 1 },
-      { ...citation, sha256: hash('changed') },
-      { ...citation, range, quoteHash: hash('wrong') },
+      { sourceRef: encodeRef('source1', [conversation, id, '1']) },
+      { sourceRef: encodeRef('source1', [conversation, id, '2']), range: { start: 0, end: 999 } },
+      { sourceRef: encodeRef('source1', [conversation, crypto.randomUUID(), '2']) },
     ])
       assert.throws(() => discussionSource(query, id, invalid, false), McpError);
     assert.throws(() => discussionSource(query, id, citation, true), /completed answers/);

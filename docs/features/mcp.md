@@ -46,26 +46,26 @@ EverChat 随版本固定 [Codex](https://chatgpt.com/oauth/codex/client.json) �
 
 ## 工具与帮助
 
-| 工具                           | 用途                                                                  |
-| ------------------------------ | --------------------------------------------------------------------- |
-| `everchat_help`                | 获取全部工具的用法、参数 schema、注意事项和调用示例，也可按工具名查询 |
-| `everchat_models_list`         | 列出可调用模型、能力和预设；不返回供应商端点、密钥或系统提示词内容    |
-| `everchat_chat`                | 新建正常对话并提问，或从明确的 `continuation` 位置继续                |
-| `everchat_run_get`             | 等待同一任务、查询状态并分页读取正文和可选思考内容                    |
-| `everchat_run_cancel`          | 停止自己的任务，保留已生成内容；重复取消不会新增任务                  |
-| `everchat_run_context_get`     | 分页读取自己任务的输入回执、来源、排除清单及可读取的逻辑文本          |
-| `everchat_run_usage_get`       | 按模型步骤分页读取 Token 依据、价格快照元数据与费用估计               |
-| `everchat_conversations_list`  | 分页发现当前 Key 获授权的正常对话                                     |
-| `everchat_conversation_read`   | 发现分支 head，逐页读取指定分支的结构化记录                           |
-| `everchat_conversation_export` | 逐页导出指定分支或轮次范围的 Markdown                                 |
-| `everchat_attachments_prepare` | 批量登记并签发固定租约的 R2 PUT 地址                                  |
-| `everchat_attachments_put`     | 用实际 UTF-8 文本或 base64 保存小文件                                 |
-| `everchat_attachments_get`     | 查询文件元数据、文本预览和剩余上传地址                                |
-| `everchat_attachments_delete`  | 删除未使用的文件；已进入消息的文件受保护                              |
+| 工具                           | 用途                                                                                         |
+| ------------------------------ | -------------------------------------------------------------------------------------------- |
+| `everchat_help`                | 获取简洁用法、注意事项和示例；支持批量查询工具，默认不返回完整 schema                        |
+| `everchat_models_list`         | 列出可调用模型、能力和预设，支持 `query` 过滤；不返回供应商端点、密钥或系统提示词内容        |
+| `everchat_chat`                | 新建对话提问，支持内联小文本 `documents`、按 `conversationRef` 恢复讨论及讨论来源引用        |
+| `everchat_run_get`             | 等待同一任务（默认 30 秒、最大 120 秒）、按 `maxOutputChars` 读取正文和可选思考内容          |
+| `everchat_run_cancel`          | 停止自己的任务并返回精简取消结果；保留已生成内容，重复取消不会新增任务                       |
+| `everchat_run_context_get`     | 分页读取自己任务的输入回执、来源、排除清单及可读取的逻辑文本                                 |
+| `everchat_run_usage_get`       | 按模型步骤分页读取 Token 依据、价格快照元数据与费用估计                                      |
+| `everchat_conversations_list`  | 按近期更新分页发现当前 Key 获授权的正常对话，支持标题 `query` 与 `limit`                     |
+| `everchat_conversation_read`   | 发现分支 head，支持 `branch: "latest_completed"`，逐页读取结构化记录并返回可复用 `sourceRef` |
+| `everchat_conversation_export` | 按 `headId` 或 `branch` 逐页导出指定轮次范围的 Markdown，使用更大默认页预算                  |
+| `everchat_attachments_prepare` | 批量登记并签发固定租约的 R2 PUT 地址                                                         |
+| `everchat_attachments_put`     | 用实际 UTF-8 文本或 base64 保存小文件                                                        |
+| `everchat_attachments_get`     | 查询文件元数据、文本预览和剩余上传地址                                                       |
+| `everchat_attachments_delete`  | 删除未使用的文件；已进入消息的文件受保护                                                     |
 
-初次接入可调用 `everchat_help({})` 查看完整说明，或调用 `everchat_help({ "tool": "everchat_chat" })` 只查看某个工具。帮助只返回静态用法，与其他工具一样需要有效的 MCP 凭据。以下能力已于 2026-10-25 发布；已经连接的客户端需刷新工具列表或重新连接，才能发现全部 14 个工具。
+初次接入可调用 `everchat_help({})` 查看简洁说明，或用 `everchat_help({ "tools": ["everchat_chat", "everchat_run_get"] })` 一次查询多个工具；仅在需要时设置 `includeSchemas: true` 获取完整输入 schema。帮助只返回静态用法并附带[权威文档](https://github.com/Wybxc/EverChat/blob/main/docs/features/mcp.md)，与其他工具一样需要有效的 MCP 凭据。已经连接的客户端需刷新工具列表或重新连接，才能发现最新工具定义。
 
-先调用 `everchat_models_list`，使用返回的精确 `modelRef`，避免同名模型产生歧义。首次提问示例为工具 arguments，不是完整 JSON-RPC 请求：
+存在默认模型时可以直接提问；需要选择特定模型时再调用 `everchat_models_list`（可用 `query` 过滤，`includeDetails: true` 返回附件限制等低频配置），使用返回的精确 `modelRef`，避免同名模型产生歧义。首次提问示例为工具 arguments，不是完整 JSON-RPC 请求：
 
 ```json
 {
@@ -86,7 +86,7 @@ EverChat 随版本固定 [Codex](https://chatgpt.com/oauth/codex/client.json) �
 }
 ```
 
-`waitMs` 默认为 10 秒，范围为 0–20 秒。等待到期、MCP 连接断开或宿主取消等待不会终止后台生成。调用方不要无间隔轮询；需要立即返回时设置 `waitMs: 0`。
+`chat.waitMs` 默认为 10 秒，范围为 0–20 秒；`run_get.waitMs` 默认为 30 秒，范围为 0–120 秒（宿主工具超时可能更短）。使用 `waitMs: 0` 提交后可以先做其他工作，再用 `run_get` 等待并读取结果。等待到期、MCP 连接断开或宿主取消等待不会终止后台生成。调用方不要无间隔轮询。
 
 终态包含 `completed`、`interrupted`、`failed` 和 `cancelled`。供应商中断且部分回答已正式保留时，可以通过返回的 `continuation` 继续：
 
@@ -113,23 +113,28 @@ EverChat 随版本固定 [Codex](https://chatgpt.com/oauth/codex/client.json) �
 
 不附带 prompt、附件或讨论资料；服务端实际发送「继续」。来源必须已终止且有新增正文。`output` 返回拼接全文，`continuedFrom` 标明来源，新版本与来源共用原提问。之后正常续聊把它作为一条 assistant 历史消息。每次继续独立计费，返回的 `usage` 和输入回执只属于本次请求；历史阅读／导出的 `continuedFrom` 保留来源关系。`progress` 的正文和思考长度表示本次执行增量，输出分页偏移表示拼接全文。原回答的思考、工具调用和供应商签名不会作为新请求的工具历史重放。
 
+小型 UTF-8 文本可以直接随聊天提交，`documents` 中的每项为 `{name, text, mediaType?, replaces?, versionNote?}`；`mediaType` 默认 `text/plain` 且必须是文本类型。内联文档始终以 `inline` 方式注入，单个最多 256 KiB、总正文最多 1 MiB；超出请使用 `attachments_put` 或 `attachments_prepare`。它们复用附件版本、`replaces` 替换和输入回执语义，使用原 `requestId` 与相同内容重试不会重复创建附件或生成；修改正文但复用 `requestId` 会被拒绝。`documents` 不能与 `discussion`、`uploadRef`、`attachments` 或 `continueAnswer` 组合。
+
+每个聊天结果都返回 `conversationRef`。在新的宿主任务中，可以用 `conversationRef` 和可选 `branch: "latest_completed"` 恢复讨论，而无需保存上一轮的 `continuation`；已授权的对话（含网页追加内容）都可续聊。存在多条可续聊分支且未指定策略时返回 `BRANCH_AMBIGUOUS` 及候选分支；存在活跃生成时返回 `CONVERSATION_BUSY`；无合法位置时返回可操作错误。首次接受请求时固定实际续聊位置，同一 `requestId` 重放不会因分支变化而改绑。未提供 `modelRef` 时优先继承对应 MCP 请求的模型/设置，否则尝试继承目标消息的可用模型，再回退默认模型。精确 `continuation` 仍是已知位置时最直接的方式。
+
 同一对话同时只允许一个生成，忙碌时明确报错。需要并行比较时，为不同请求创建独立对话。
 
 ## 重试、分页与错误
 
 - `requestId` 是业务幂等键，独立于 MCP 请求 ID。传输失败或结果未知时，必须使用**原 requestId 和原参数**重试；仅等待时间可以改变。新 requestId 表示有意发起新模型调用，可能再次计费。
 - 同密钥、同 ID、同参数返回原任务；参数不同返回 `IDEMPOTENCY_CONFLICT`。模型配置在接受时冻结，之后改设置不会改变原任务。
-- 正文通过 `output.text` 返回。如果 `output.hasMore` 为 true，将 `output.nextCursor` 作为下一次查询的 `outputCursor`，逐页拼接至 false。完成状态不代表当前页已含全文。
+- 正文通过 `output.text` 返回。`maxOutputChars` 控制单次读取预算，默认 16,384、最大 65,536 UTF-16 单元；服务端按需跨内部 4,096 字符分块与续写段拼接。如果 `output.hasMore` 为 true，将 `output.nextCursor` 作为下一次查询的 `outputCursor`，逐页拼接至 false。完成状态不代表当前页已含全文。
 - 运行中也可读取已持久化的内容。追上尾部时保存 `resumeCursor`，稍后从此处继续；`contentFinal` 表示是否还会追加。供应商替换先前文本时返回 `OUTPUT_CHANGED`，应丢弃该通道已拼接的内容并不带游标重读。查询不会强制保存实时尾部。
-- 思考默认不返回。使用 `includeReasoning: true` 读取，并通过独立的 `reasoningCursor` 分页。每页最多 8,192 个 UTF-16 单元，不拆开 Unicode 代理对；不截断总内容。
+- 思考默认不返回。使用 `includeReasoning: true` 读取，并通过独立的 `reasoningCursor` 分页；同样受 `maxOutputChars` 预算约束，不拆开 Unicode 代理对、不截断总内容。
 - `completion` 与分页独立：运行中为 `null`，终态的 `truncated: true` 表示供应商因长度结束。应先读完现有页面，再由调用方用新 `requestId`、明确 `continuation` 和 `continueAnswer: true` 请求继续生成。断流、取消和未知结束原因不会冒充长度截断。
 - `progress` 返回可观测阶段、时间与持久化长度。可区分尚未认领、准备输入、等待供应商、生成、等待工具及最终保存；思考已输出而正文为空也可辨认。`stale` 只提示一分钟未观察到业务进展，不等于失败，不会自动取消或另起计费调用。旧记录没有回填的进展数据时为 `null`。查询不产生 SQL 心跳，`pollAfterMs` 提供建议等待时间。
-- 用量字段缺失时显式返回 `null`，真实零保留。`dimensions` 给出来源、已知小计和覆盖步骤数；有任何模型步骤缺少某字段时，小计不冒充完整总量。`finalized` 表示任务结束，独立于 `completeness`。原始数字冲突时保留并标记 `inconsistent_usage`。
-- 错误提供稳定 code、stage、retryable 和可用 HTTP 状态；不返回可能泄漏凭据的原始供应商响应。`OUTCOME_UNKNOWN` 表示结果未确认，不代表供应商未收到请求，不能擅自换 ID 重试。
+- 默认运行结果只返回精简的进度阶段与用量汇总（`inputTokens`/`outputTokens`/`totalTokens`/`completeness`/`finalized`），不返回完整输入回执、供应商响应诊断或用量 `dimensions`；这些详情通过 `everchat_run_context_get` 与 `everchat_run_usage_get` 按需读取。用量字段缺失时显式返回 `null`，真实零保留；未知用量或价格不能解释为零。阻断或异常时可携带可选 `hint` 给出恢复动作。
+- 错误提供稳定 code、stage、retryable、可用 HTTP 状态和可选 hint；不返回可能泄漏凭据的原始供应商响应。`OUTCOME_UNKNOWN` 表示结果未确认，不代表供应商未收到请求，不能擅自换 ID 重试。
+- 取消接口返回 `status`、任务/对话引用、`cancellation` 结果和后续提示，不重复返回完整运行状态或正文；需要保留的部分正文再调用 `everchat_run_get`。
 
 不提供其他 MCP Server 递归调用或临时调用模式。
 
-## 文件与版本（实现分支，尚未发布）
+## 文件与版本
 
 二进制文件使用 `everchat_attachments_prepare → R2 PUT → everchat_chat`，没有确认步骤。批次超过 16 项时用 `everchat_attachments_get`、原 `uploadRef`、`view: "uploads"` 和游标签发后续地址。请求只登记名称、MIME、大小、SHA-256 和用途，不接受本地路径代替文件字节。PUT 使用原地址与全部签名头，禁止重定向，不发送 EverChat Key 或 Cookie。原文件接收时检查大小与 MIME；生成加载材料时才验证实际输入摘要，不把 HEAD 当作完整性证明。
 
@@ -155,15 +160,15 @@ pnpm exec tsx scripts/mcp/upload.ts /private/tmp/files.json /private/tmp/upload-
 
 密钥用 `EVERCHAT_API_KEY` 环境变量提供，接口用 `EVERCHAT_MCP_URL` 指定。清单形如 `{"files":[{"path":"/absolute/1021.typ"}]}`，续聊可加 `continuation`，文件可加 `replaces`／`versionNote`。状态文件只保存固定身份与元数据；失败后用相同清单与状态路径重试。换内容应显式选新状态路径。程序输出 refs，不输出正文、密钥或签名地址；再将 refs 交给聊天工具。不要将本机状态文件提交到仓库。
 
-## 独立提案与审查（实现分支，尚未发布）
+## 独立提案与审查
 
 `everchat_chat.discussion` 新建正常对话，与 `continuation`、`uploadRef`、`attachments` 互斥。`mode: "independent"` 只加入明确的用户背景消息与已解析文本文件；`mode: "review"` 再加入明确的目标回答。两者都不继承来源父链、思考、工具资料或派生摘要。
 
-从结构化记录取得消息 `ref`、`revision`，拼接该消息完整正文并计算 UTF-8 SHA-256，组成 `{messageRef, revision, sha256}` 引用。需要片段时增加 UTF-16 左闭右开 `range` 与选中文本的 `quoteHash`；审查 `targets` 另可带 `claimId`。版本、哈希、范围或引文不符时，在发模型请求前拒绝。背景只能引用完成的用户消息；targets 只能引用完成的回答；全部来源都须获当前 Key 授权。
+普通来源引用使用服务端生成的 `sourceRef`：聊天终态的 `sources.prompt`／`sources.answer` 或 `everchat_conversation_read` 的 message 记录会直接返回。讨论参数使用 `{sourceRef}`，需要片段时增加 UTF-16 左闭右开 `range`；审查 `targets` 另可带 `claimId`。服务端负责校验版本、读取正文并计算摘要和选区引文，不再要求调用方自行拼接正文或计算 SHA-256。版本或范围不符时在发模型请求前拒绝。背景只能引用完成的用户消息；targets 只能引用完成的回答；全部来源都须获当前 Key 授权。
 
 文件背景由 `discussion.files` 的精确 attachmentRefs 指定，必须已解析。所选正文、版本、出处与白名单策略一次性保存为可见的用户资料消息，随后可正常续聊、复制、备份、读取与导出。当前实现将跨对话背景保存为文本快照，受消息行和上下文预算约束；不跨对话复用二进制图片，也不复制整个对话。服务端只能保证来源选择与引用一致，不能证明材料语义上独立或审查结论正确。
 
-## 输入回执与用量明细（实现分支，尚未发布）
+## 输入回执与用量明细
 
 `context` 摘要给出所选／省略／摘要覆盖的数量、实际估算方法与回执状态。`pending` 尚未完成最终组装；`assembled` 已在发送边界组装并保存依据；`submission_attempted` 已尝试发出请求。这些均不证明供应商完整接收或模型理解。历史请求没有回执时为 `unavailable`，不根据当前配置重建。
 
@@ -173,15 +178,15 @@ pnpm exec tsx scripts/mcp/upload.ts /private/tmp/files.json /private/tmp/upload-
 
 `everchat_run_usage_get` 复用账本，按模型步骤分页；`scope: "answer_model_steps"` 不含自动标题、摘要和网页服务费用。`pending_accounting` 表示账本尚未追上任务，查询不会补算或改变价格。费用以十进制币种字符串返回，基于当时价格快照，属于估算；不把不同币种相加。用 `view: "costs"` 按币种精确汇总所有模型步骤，联网搜索／读取费用单列且不计入回答模型费用；自动标题与摘要因属于其他任务而明确列为排除项。未完全定价时 `amount` 为 null、`knownSubtotal` 保留已知金额，账本变化后费用分页需重新读取。
 
-## 讨论记录与导出（实现分支，尚未发布）
+## 讨论记录与导出
 
 Key 创建的对话会登记显式读取授权，包含以后在该对话中通过网页追加的消息。其他 Key 及网页独立创建的对话默认不可见；知道 ID、URL 或 ref 不会取得授权。撤销 Key 后拒绝后续读取，已经下载的内容无法远程撤回。存量授权只在离线迁移中从无歧义的 MCP 创建记录建立。
 
-先调用 `everchat_conversations_list` 取得 `conversationRef`；调用 `everchat_conversation_read` 并指定 `view: "branches"` 发现分支，再用明确的 `headId` 读取。结果按照提问／回答轮次排列，摘要作为有覆盖边界的附加记录，兄弟分支不混入。长正文、可选思考、附件 JSON 元数据、摘要覆盖列表及可选公开工具资料均可跨页；按 messageId 和通道合并片段，游标保持不透明。
+先调用 `everchat_conversations_list` 取得 `conversationRef`（支持 `query` 标题过滤、`limit` 与近期更新排序）；调用 `everchat_conversation_read` 并指定 `view: "branches"` 发现分支，再用明确的 `headId` 或 `branch: "latest_completed"` 读取。结果按照提问／回答轮次排列，摘要作为有覆盖边界的附加记录，兄弟分支不混入。长正文、可选思考、附件 JSON 元数据、摘要覆盖列表及可选公开工具资料均可跨页；按 messageId 和通道合并片段，游标保持不透明。
 
 读取固定对话 revision 和 epoch，任意并发修改均保守返回 `SNAPSHOT_CHANGED`，需丢弃旧分页并重新开始。默认拒绝仍在生成的分支；显式 `includeActive: true` 时返回持久化片段并标记 `partial`。不会强刷生成缓冲或为读取调用模型。
 
-`everchat_conversation_export` 使用同样的 head 与读取参数，支持 `fromRound`／`toRound`。逐页拼接 `text` 即为 Markdown，保留模型、时间、消息与分支引用、附件版本和摘要边界；不附带原文件、base64、预签名 URL 或供应商私有续接资料。数据变化时也须重新导出，不能继续拼接旧快照。
+`everchat_conversation_export` 使用同样的 head／branch 与读取参数，支持 `fromRound`／`toRound`，默认使用更大的单页预算（65,536，可由 `maxOutputChars` 调整）以减少分页。逐页拼接 `text` 即为 Markdown，保留模型、时间、消息与分支引用、附件版本和摘要边界；不附带原文件、base64、预签名 URL 或供应商私有续接资料。数据变化时也须重新导出，不能继续拼接旧快照。
 
 `progress.firstContentAt` 和 `lastContentAt` 是持久检查点观察到内容的时间，包含缓冲等待；实际网络首输出时间由既有生成计时单独记录。
 
@@ -203,7 +208,7 @@ Cloudflare Access 保护 `/api` 和 `/auth`，包括浏览器同意页 `/auth/mc
 
 设计、范围和待验收边界见 [MCP 计划](../plans/everchat-mcp-server-plan.md)。
 
-后续的实际输入回执、运行进展、完整分支读取／导出、附件版本及独立提案／审查见[上下文可见性与讨论记录改进计划](../plans/mcp-discussion-observability-plan.md)，这些扩展尚未上线。
+实际输入回执、运行进展、完整分支读取／导出、附件版本及独立提案／审查的设计背景见[上下文可见性与讨论记录改进计划](../plans/mcp-discussion-observability-plan.md)。
 
 ## 文本附件按需读取
 

@@ -8,12 +8,12 @@ import { mcpRevoked } from './principal';
 import {
   cancelSchema,
   chatSchema,
-  emptySchema,
   getSchema,
   helpInputSchema,
   helpResultSchema,
   McpError,
   modelsSchema,
+  modelsListSchema,
   runSchema,
   contextGetSchema,
   contextResultSchema,
@@ -24,8 +24,10 @@ import {
   conversationReadSchema,
   conversationReadResultSchema,
   conversationExportResultSchema,
+  cancelResultSchema,
+  type McpFailure,
 } from './contracts';
-import { mcpHelp, mcpToolDescriptions } from './help';
+import { MCP_INSTRUCTIONS, mcpHelp, mcpToolDescriptions } from './help';
 import { McpChatService } from './service';
 import {
   attachmentsPrepareSchema,
@@ -39,16 +41,86 @@ import {
 function schema<T extends GenericSchema>(source: T) {
   const converted = toStandardJsonSchema(source),
     json = converted['~standard'].jsonSchema;
+  const cache = new Map<string, Record<string, unknown>>();
+  const cached = (kind: 'input' | 'output') => (options: Parameters<typeof json.input>[0]) => {
+    const key = JSON.stringify([options.target, options.libraryOptions ?? null]);
+    let value = cache.get(key);
+    if (!value) {
+      value = json[kind]({ ...options, libraryOptions: { errorMode: 'ignore' } });
+      cache.set(key, value);
+    }
+    return value;
+  };
   return {
     '~standard': {
       ...converted['~standard'],
       jsonSchema: {
-        input: (options: Parameters<typeof json.input>[0]) =>
-          json.input({ ...options, libraryOptions: { errorMode: 'ignore' } }),
-        output: (options: Parameters<typeof json.output>[0]) =>
-          json.output({ ...options, libraryOptions: { errorMode: 'ignore' } }),
+        input: cached('input'),
+        output: cached('output'),
       },
     },
+  };
+}
+// Static tool schemas are converted once per module load, not once per request.
+const toolSchemas = {
+  helpInput: schema(helpInputSchema),
+  helpResult: schema(helpResultSchema),
+  modelsList: schema(modelsListSchema),
+  models: schema(modelsSchema),
+  chat: schema(chatSchema),
+  run: schema(runSchema),
+  get: schema(getSchema),
+  contextInput: schema(contextGetSchema),
+  contextResult: schema(contextResultSchema),
+  usageInput: schema(usageGetSchema),
+  usageResult: schema(usageResultSchema),
+  conversationList: schema(conversationListSchema),
+  conversationListResult: schema(conversationListResultSchema),
+  conversationRead: schema(conversationReadSchema),
+  conversationReadResult: schema(conversationReadResultSchema),
+  conversationExportResult: schema(conversationExportResultSchema),
+  cancelInput: schema(cancelSchema),
+  cancelResult: schema(cancelResultSchema),
+  attachmentsPrepare: schema(attachmentsPrepareSchema),
+  attachmentsPut: schema(attachmentsPutSchema),
+  attachmentsGet: schema(attachmentsGetSchema),
+  attachmentsDelete: schema(attachmentsDeleteSchema),
+  attachmentsResult: schema(attachmentsResultSchema),
+  attachmentsDeleteResult: schema(attachmentsDeleteResultSchema),
+};
+type Operation = 'read' | 'submit' | 'upload' | 'cancel';
+function operationFailure(operation: Operation): McpFailure {
+  if (operation === 'submit')
+    return {
+      code: 'OUTCOME_UNKNOWN',
+      message:
+        'The operation could not be confirmed. For chat submissions, retry the original requestId and input; do not issue a new paid request.',
+      stage: 'transport',
+      retryable: true,
+      hint: 'Retry everchat_chat with the same requestId and original arguments.',
+    };
+  if (operation === 'cancel')
+    return {
+      code: 'OUTCOME_UNKNOWN',
+      message: 'Cancellation could not be confirmed.',
+      stage: 'transport',
+      retryable: true,
+      hint: 'Retry everchat_run_cancel with the same runRef; cancellation is idempotent and never starts a new generation.',
+    };
+  if (operation === 'upload')
+    return {
+      code: 'ATTACHMENT_OUTCOME_UNKNOWN',
+      message: 'The file operation could not be confirmed.',
+      stage: 'attachments',
+      retryable: true,
+      hint: 'Retry the same attachment operation with the original uploadId and input; do not create new upload identities.',
+    };
+  return {
+    code: 'READ_FAILED',
+    message: 'The read-only operation could not be completed.',
+    stage: 'transport',
+    retryable: true,
+    hint: 'Retry this read-only call. No model generation was started.',
   };
 }
 
@@ -61,8 +133,11 @@ export async function serveMcp(request: Request, env: Env) {
     const handler = createMcpHandler(
       () => {
         const service = new McpChatService(env, principal, request.signal);
-        const server = new McpServer({ name: 'EverChat', version: '1.0.0' });
-        const result = async (action: () => Promise<object>) => {
+        const server = new McpServer(
+          { name: 'EverChat', version: '1.0.0' },
+          { instructions: MCP_INSTRUCTIONS },
+        );
+        const result = async (operation: Operation, action: () => Promise<object>) => {
           try {
             const value = await action();
             if (!(await env.LIBRARY.getByName('personal').mcpPrincipalExists(principal.id)))
@@ -72,16 +147,7 @@ export async function serveMcp(request: Request, env: Env) {
               structuredContent: value as Record<string, unknown>,
             };
           } catch (error) {
-            const detail =
-              error instanceof McpError
-                ? error.detail
-                : {
-                    code: 'OUTCOME_UNKNOWN',
-                    message:
-                      'The operation could not be confirmed. For chat submissions, retry the original requestId and input; do not issue a new paid request.',
-                    stage: 'transport',
-                    retryable: true,
-                  };
+            const detail = error instanceof McpError ? error.detail : operationFailure(operation);
             return {
               isError: true,
               content: [{ type: 'text' as const, text: JSON.stringify(detail) }],
@@ -93,28 +159,29 @@ export async function serveMcp(request: Request, env: Env) {
           'everchat_help',
           {
             description: mcpToolDescriptions.everchat_help,
-            inputSchema: schema(helpInputSchema),
-            outputSchema: schema(helpResultSchema),
+            inputSchema: toolSchemas.helpInput,
+            outputSchema: toolSchemas.helpResult,
             annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
           },
-          ({ tool }) => result(async () => mcpHelp(tool)),
+          ({ tools, includeSchemas }) =>
+            result('read', async () => mcpHelp({ tools, includeSchemas })),
         );
         server.registerTool(
           'everchat_models_list',
           {
             description: mcpToolDescriptions.everchat_models_list,
-            inputSchema: schema(emptySchema),
-            outputSchema: schema(modelsSchema),
+            inputSchema: toolSchemas.modelsList,
+            outputSchema: toolSchemas.models,
             annotations: { readOnlyHint: true, openWorldHint: false },
           },
-          () => result(() => service.models()),
+          (input) => result('read', () => service.models(input)),
         );
         server.registerTool(
           'everchat_chat',
           {
             description: mcpToolDescriptions.everchat_chat,
-            inputSchema: schema(chatSchema),
-            outputSchema: schema(runSchema),
+            inputSchema: toolSchemas.chat,
+            outputSchema: toolSchemas.run,
             annotations: {
               readOnlyHint: false,
               destructiveHint: false,
@@ -122,74 +189,74 @@ export async function serveMcp(request: Request, env: Env) {
               openWorldHint: true,
             },
           },
-          (input) => result(() => service.chat(input)),
+          (input) => result('submit', () => service.chat(input)),
         );
         server.registerTool(
           'everchat_run_get',
           {
             description: mcpToolDescriptions.everchat_run_get,
-            inputSchema: schema(getSchema),
-            outputSchema: schema(runSchema),
+            inputSchema: toolSchemas.get,
+            outputSchema: toolSchemas.run,
             annotations: { readOnlyHint: true, openWorldHint: false },
           },
-          (input) => result(() => service.get(input)),
+          (input) => result('read', () => service.get(input)),
         );
         server.registerTool(
           'everchat_run_context_get',
           {
             description: mcpToolDescriptions.everchat_run_context_get,
-            inputSchema: schema(contextGetSchema),
-            outputSchema: schema(contextResultSchema),
+            inputSchema: toolSchemas.contextInput,
+            outputSchema: toolSchemas.contextResult,
             annotations: { readOnlyHint: true, openWorldHint: false },
           },
-          (input) => result(() => service.context(input)),
+          (input) => result('read', () => service.context(input)),
         );
         server.registerTool(
           'everchat_run_usage_get',
           {
             description: mcpToolDescriptions.everchat_run_usage_get,
-            inputSchema: schema(usageGetSchema),
-            outputSchema: schema(usageResultSchema),
+            inputSchema: toolSchemas.usageInput,
+            outputSchema: toolSchemas.usageResult,
             annotations: { readOnlyHint: true, openWorldHint: false },
           },
-          (input) => result(() => service.usage(input)),
+          (input) => result('read', () => service.usage(input)),
         );
         server.registerTool(
           'everchat_conversations_list',
           {
             description: mcpToolDescriptions.everchat_conversations_list,
-            inputSchema: schema(conversationListSchema),
-            outputSchema: schema(conversationListResultSchema),
+            inputSchema: toolSchemas.conversationList,
+            outputSchema: toolSchemas.conversationListResult,
             annotations: { readOnlyHint: true, openWorldHint: false },
           },
-          ({ cursor }) => result(() => service.history.list(cursor)),
+          (input) => result('read', () => service.history.list(input)),
         );
         server.registerTool(
           'everchat_conversation_read',
           {
             description: mcpToolDescriptions.everchat_conversation_read,
-            inputSchema: schema(conversationReadSchema),
-            outputSchema: schema(conversationReadResultSchema),
+            inputSchema: toolSchemas.conversationRead,
+            outputSchema: toolSchemas.conversationReadResult,
             annotations: { readOnlyHint: true, openWorldHint: false },
           },
-          (input) => result(() => service.history.read(input)),
+          (input) => result('read', () => service.history.read(input)),
         );
         server.registerTool(
           'everchat_conversation_export',
           {
             description: mcpToolDescriptions.everchat_conversation_export,
-            inputSchema: schema(conversationReadSchema),
-            outputSchema: schema(conversationExportResultSchema),
+            inputSchema: toolSchemas.conversationRead,
+            outputSchema: toolSchemas.conversationExportResult,
             annotations: { readOnlyHint: true, openWorldHint: false },
           },
-          (input) => result(() => service.history.export(input)),
+          (input) => result('read', () => service.history.export(input)),
         );
         server.registerTool(
           'everchat_run_cancel',
           {
             description: mcpToolDescriptions.everchat_run_cancel,
-            inputSchema: schema(cancelSchema),
-            outputSchema: schema(runSchema),
+            inputSchema: toolSchemas.cancelInput,
+            outputSchema: toolSchemas.cancelResult,
             annotations: {
               readOnlyHint: false,
               destructiveHint: false,
@@ -197,14 +264,14 @@ export async function serveMcp(request: Request, env: Env) {
               openWorldHint: false,
             },
           },
-          ({ runRef }) => result(() => service.cancel(runRef)),
+          ({ runRef }) => result('cancel', () => service.cancel(runRef)),
         );
         server.registerTool(
           'everchat_attachments_prepare',
           {
             description: mcpToolDescriptions.everchat_attachments_prepare,
-            inputSchema: schema(attachmentsPrepareSchema),
-            outputSchema: schema(attachmentsResultSchema),
+            inputSchema: toolSchemas.attachmentsPrepare,
+            outputSchema: toolSchemas.attachmentsResult,
             annotations: {
               readOnlyHint: false,
               destructiveHint: false,
@@ -212,14 +279,14 @@ export async function serveMcp(request: Request, env: Env) {
               openWorldHint: false,
             },
           },
-          (input) => result(() => service.filesPrepare(input)),
+          (input) => result('upload', () => service.filesPrepare(input)),
         );
         server.registerTool(
           'everchat_attachments_put',
           {
             description: mcpToolDescriptions.everchat_attachments_put,
-            inputSchema: schema(attachmentsPutSchema),
-            outputSchema: schema(attachmentsResultSchema),
+            inputSchema: toolSchemas.attachmentsPut,
+            outputSchema: toolSchemas.attachmentsResult,
             annotations: {
               readOnlyHint: false,
               destructiveHint: false,
@@ -227,14 +294,14 @@ export async function serveMcp(request: Request, env: Env) {
               openWorldHint: false,
             },
           },
-          (input) => result(() => service.filesPut(input)),
+          (input) => result('upload', () => service.filesPut(input)),
         );
         server.registerTool(
           'everchat_attachments_get',
           {
             description: mcpToolDescriptions.everchat_attachments_get,
-            inputSchema: schema(attachmentsGetSchema),
-            outputSchema: schema(attachmentsResultSchema),
+            inputSchema: toolSchemas.attachmentsGet,
+            outputSchema: toolSchemas.attachmentsResult,
             annotations: {
               readOnlyHint: false,
               destructiveHint: false,
@@ -242,14 +309,14 @@ export async function serveMcp(request: Request, env: Env) {
               openWorldHint: false,
             },
           },
-          (input) => result(() => service.filesGet(input)),
+          (input) => result('read', () => service.filesGet(input)),
         );
         server.registerTool(
           'everchat_attachments_delete',
           {
             description: mcpToolDescriptions.everchat_attachments_delete,
-            inputSchema: schema(attachmentsDeleteSchema),
-            outputSchema: schema(attachmentsDeleteResultSchema),
+            inputSchema: toolSchemas.attachmentsDelete,
+            outputSchema: toolSchemas.attachmentsDeleteResult,
             annotations: {
               readOnlyHint: false,
               destructiveHint: true,
@@ -257,7 +324,7 @@ export async function serveMcp(request: Request, env: Env) {
               openWorldHint: false,
             },
           },
-          ({ attachmentRefs }) => result(() => service.filesDelete(attachmentRefs)),
+          ({ attachmentRefs }) => result('upload', () => service.filesDelete(attachmentRefs)),
         );
         return server;
       },

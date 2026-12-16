@@ -1,13 +1,19 @@
 import { DurableObject } from 'cloudflare:workers';
-import { McpRequests, type McpRecord } from '../mcp/store';
-import { McpError, type ChatArguments, type McpFailure } from '../mcp/contracts';
+import { McpRequests, type ChatTarget, type McpRecord } from '../mcp/store';
+import { decodeRef, fail, McpError, type ChatArguments, type McpFailure } from '../mcp/contracts';
 import { McpDiscussion } from '../mcp/discussion';
 import { MCP_REQUESTS_SCHEMA } from '../mcp/schema';
 import { McpKeys, MCP_KEYS_SCHEMA } from '../mcp/keys';
 import { McpOAuthStore, type McpAuthorizationRequest } from '../mcp/oauth-store';
 import { mcpRevoked, oauthPrincipalPrefix } from '../mcp/principal';
 import { MCP_GRANTS_SCHEMA } from '../mcp/history';
-import { McpAttachments, MCP_ATTACHMENTS_SCHEMA, mcpAttachmentFailure } from '../mcp/attachments';
+import {
+  McpAttachments,
+  MCP_ATTACHMENTS_SCHEMA,
+  derivedUuid,
+  mcpAttachmentFailure,
+  type ResolvedAttachments,
+} from '../mcp/attachments';
 import type {
   AttachmentsPrepareArguments,
   AttachmentsPutArguments,
@@ -1263,8 +1269,86 @@ export class Library extends DurableObject<Env> {
       throw error;
     }
   }
-  mcpCatalog() {
-    return this.mcpAction(() => this.mcpRequests().catalog());
+  mcpCatalog(input: Parameters<ReturnType<Library['mcpRequests']>['catalog']>[0] = {}) {
+    return this.mcpAction(() => this.mcpRequests().catalog(input));
+  }
+  private mcpContinuationTarget(principal: string, continuation: string): ChatTarget {
+    const [conversationId, requestId, assistantId] = decodeRef('continue1', continuation, 3);
+    const parent = this.mcpRequests().get(principal, requestId);
+    if (
+      !parent ||
+      parent.conversationId !== conversationId ||
+      parent.submission?.assistantId !== assistantId ||
+      !this.get(conversationId)
+    )
+      fail(
+        'PARENT_UNAVAILABLE',
+        'This continuation is unavailable to the authenticated principal.',
+        'authorization',
+      );
+    return { conversationId, parentId: assistantId, parent, continuation };
+  }
+  private async mcpConversationTarget(
+    principal: string,
+    conversationRef: string,
+    branch?: 'latest_completed',
+  ): Promise<ChatTarget> {
+    const [conversationId] = decodeRef('conversation1', conversationRef, 1);
+    if (!this.mcpConversationAllowed(principal, conversationId))
+      fail(
+        'CONVERSATION_UNAVAILABLE',
+        'This conversation is not authorized for this API key.',
+        'authorization',
+      );
+    const result = await this.env.CONVERSATIONS.getByName(conversationId).mcpContinueTarget(branch);
+    if (!result)
+      fail('CONVERSATION_UNAVAILABLE', 'This conversation was deleted.', 'authorization');
+    if ('error' in result || !('value' in result))
+      throw new McpError(
+        result.error ?? {
+          code: 'CONVERSATION_UNAVAILABLE',
+          message: 'This conversation cannot be continued.',
+          stage: 'retrieval',
+          retryable: false,
+        },
+      );
+    if (!this.mcpConversationAllowed(principal, conversationId))
+      fail(
+        'CONVERSATION_UNAVAILABLE',
+        'This conversation is not authorized for this API key.',
+        'authorization',
+      );
+    const parent = this.mcpRequests().findByAssistant(
+      principal,
+      conversationId,
+      result.value.parentId,
+    );
+    return {
+      conversationId,
+      parentId: result.value.parentId,
+      parent,
+      continuation: null,
+      ...(parent ? {} : { modelId: result.value.modelId, providerId: result.value.providerId }),
+    };
+  }
+  private createMcpTarget(
+    principal: string,
+    prompt: string,
+    conversationId: string = crypto.randomUUID(),
+  ): ChatTarget {
+    const created = this.create(conversationId, prompt.trim().slice(0, 80), 'fallback');
+    if (created && typeof created === 'object' && 'error' in created)
+      fail(
+        'CONVERSATION_UNAVAILABLE',
+        'Unable to create a conversation. Check workspace capacity.',
+      );
+    this.ctx.storage.sql.exec(
+      'INSERT OR IGNORE INTO mcp_conversation_grants VALUES (?,?,?)',
+      principal,
+      conversationId,
+      Date.now(),
+    );
+    return { conversationId, parentId: null, continuation: null };
   }
   async mcpPrepare(principal: string, input: ChatArguments) {
     return this.mcpFileAction(
@@ -1272,7 +1356,38 @@ export class Library extends DurableObject<Env> {
       async () => {
         const previous = this.mcpRequests().replay(principal, input);
         if (previous) return previous;
-        const files = await this.mcpAttachments().resolve(principal, input);
+        let target: ChatTarget | undefined;
+        if (input.continuation) target = this.mcpContinuationTarget(principal, input.continuation);
+        else if (input.conversationRef)
+          target = await this.mcpConversationTarget(principal, input.conversationRef, input.branch);
+        let files: ResolvedAttachments | undefined;
+        if (input.documents?.length) {
+          if (!target)
+            target = this.createMcpTarget(
+              principal,
+              input.prompt,
+              derivedUuid(`inline-conversation:${input.requestId}`),
+            );
+          const inline = await this.mcpAttachments().putInline(principal, input, target);
+          files = await this.mcpAttachments().resolve(
+            principal,
+            {
+              requestId: input.requestId,
+              continuation: input.continuation,
+              uploadRef: inline!.uploadRef,
+              attachments: inline!.selections,
+            },
+            target,
+          );
+        } else if (input.uploadRef || input.attachments?.length) {
+          files = await this.mcpAttachments().resolve(principal, input, target);
+          if (!target)
+            target = {
+              conversationId: files!.conversationId,
+              parentId: files!.parentId,
+              continuation: input.continuation ?? null,
+            };
+        }
         const discussionPrompt = await new McpDiscussion(
           (id) => this.mcpConversationAllowed(principal, id),
           async (id, messageId, citation, target) => {
@@ -1303,10 +1418,11 @@ export class Library extends DurableObject<Env> {
             files,
             discussionPrompt,
             permissions.readSystemPrompts,
+            target,
           );
         });
       },
-      Boolean(input.uploadRef || input.attachments?.length),
+      Boolean(input.uploadRef || input.attachments?.length || input.documents?.length),
     );
   }
   mcpRequest(principal: string, requestId: string) {
@@ -1327,15 +1443,38 @@ export class Library extends DurableObject<Env> {
         .toArray().length > 0
     );
   }
-  mcpConversations(principal: string, after?: { createdAt: number; id: string }) {
+  mcpConversations(
+    principal: string,
+    options: {
+      query?: string;
+      limit?: number;
+      after?: { updatedAt: number; id: string };
+    } = {},
+  ) {
     if (!this.mcpPrincipalExists(principal)) return [];
+    const query = options.query?.trim().toLowerCase() ?? '';
+    const limit = Math.min(Math.max(options.limit ?? 16, 1), 50);
+    const conditions = [
+      'g.principal=?',
+      'NOT EXISTS (SELECT 1 FROM conversation_deletions WHERE id=c.id)',
+    ];
+    const params: SqlStorageValue[] = [principal];
+    if (query) {
+      conditions.push('instr(lower(c.title), ?) > 0');
+      params.push(query);
+    }
+    if (options.after) {
+      conditions.push('(c.updatedAt < ? OR (c.updatedAt = ? AND c.id < ?))');
+      params.push(options.after.updatedAt, options.after.updatedAt, options.after.id);
+    }
+    params.push(limit + 1);
     return this.ctx.storage.sql
       .exec<{ id: string; title: string; createdAt: number; updatedAt: number }>(
-        `SELECT c.id,c.title,c.createdAt,c.updatedAt FROM conversations AS c JOIN mcp_conversation_grants AS g ON g.conversationId=c.id
-       WHERE g.principal=? AND NOT EXISTS (SELECT 1 FROM conversation_deletions WHERE id=c.id)
-       ${after ? 'AND (c.createdAt>? OR (c.createdAt=? AND c.id>?))' : ''} ORDER BY c.createdAt,c.id LIMIT 17`,
-        principal,
-        ...(after ? [after.createdAt, after.createdAt, after.id] : []),
+        `SELECT c.id,c.title,c.createdAt,c.updatedAt FROM conversations AS c
+         JOIN mcp_conversation_grants AS g ON g.conversationId=c.id
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY c.updatedAt DESC, c.id DESC LIMIT ?`,
+        ...params,
       )
       .toArray();
   }

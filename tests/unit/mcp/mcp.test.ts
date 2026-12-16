@@ -24,6 +24,7 @@ import { McpKeys, MCP_KEYS_SCHEMA } from '../../../worker/mcp/keys';
 import { MCP_REQUESTS_SCHEMA } from '../../../worker/mcp/schema';
 import { MCP_GRANTS_SCHEMA } from '../../../worker/mcp/history';
 import { McpRequests } from '../../../worker/mcp/store';
+import { McpAttachments, MCP_ATTACHMENTS_SCHEMA } from '../../../worker/mcp/attachments';
 import type { Env } from '../../../worker/http/env';
 import type { ProviderSettingsStore } from '../../../worker/providers/store';
 import { defaultProviderSettings, runtimeProviderConfig } from '../../../worker/providers/config';
@@ -154,6 +155,10 @@ test('MCP idempotency freezes accepted configuration before mutable model lookup
     );
     const modelRef = store.catalog().models[0].ref;
     assert.equal(JSON.stringify(store.catalog()).includes('private'), false);
+    assert.equal(store.catalog().attachments, undefined);
+    assert.equal(store.catalog({ query: 'missing' }).models.length, 0);
+    assert.equal(store.catalog({ query: 'TEST', includeDetails: true }).models.length, 1);
+    assert.ok(store.catalog({ includeDetails: true }).attachments);
     const input = v.parse(chatSchema, {
       requestId: crypto.randomUUID(),
       modelRef,
@@ -164,7 +169,7 @@ test('MCP idempotency freezes accepted configuration before mutable model lookup
     settings.providers[0].models[0].enabled = false;
     settings.providers[0].apiKey = 'changed-key';
     assert.deepEqual(
-      store.prepare('one', { ...input, waitMs: 10_000 }),
+      store.prepare('one', { ...input, waitMs: 10_000, maxOutputChars: 4096 }),
       JSON.parse(JSON.stringify(first)),
     );
     assert.equal(conversations.size, 1);
@@ -341,18 +346,20 @@ test('MCP returns persisted running output and a reusable tail cursor without tr
       CONVERSATIONS: {
         getByName: () => ({
           mcpStatus: (id: string) => readMcpStatus(query, id),
+          mcpSourceRefs: () => ({}),
           mcpPage: (
             id: string,
             channel: 'content' | 'reasoning',
             offset: number,
             expectedEpoch?: number,
+            limit?: number,
           ) => {
             const progress = new GenerationProgressStore(query).get(id);
             const epoch = progress?.[channel].epoch ?? 0;
             if (expectedEpoch !== undefined && expectedEpoch !== epoch)
               return { error: 'output_changed' };
             return {
-              ...journal.page(id, channel, offset),
+              ...journal.page(id, channel, offset, limit),
               epoch,
               persistedAt: progress?.persistedAt ?? null,
               revision: progress?.revision ?? null,
@@ -363,7 +370,21 @@ test('MCP returns persisted running output and a reusable tail cursor without tr
     } as unknown as Env;
     const service = new McpChatService(env, { id: 'owner' });
     const runRef = encodeRef('run1', [record.conversationId, record.requestId]);
-    const first = await service.get({ runRef, waitMs: 0, includeReasoning: true });
+    const budgeted = await service.get({
+      runRef,
+      waitMs: 0,
+      maxOutputChars: 5,
+      includeReasoning: false,
+    });
+    assert.equal(budgeted.output.text, 'saved');
+    assert.equal(budgeted.output.hasMore, true);
+    assert.ok(budgeted.output.nextCursor);
+    const first = await service.get({
+      runRef,
+      waitMs: 0,
+      maxOutputChars: 16_384,
+      includeReasoning: true,
+    });
     assert.equal(v.safeParse(runSchema, first).success, true);
     assert.equal(first.output.text, 'saved prefix');
     assert.equal(first.reasoning?.text, 'thinking');
@@ -373,7 +394,13 @@ test('MCP returns persisted running output and a reusable tail cursor without tr
     assert.equal(first.progress?.phase, 'generating');
     assert.equal(first.progress?.content.length, 'saved prefix'.length);
     const cursor = first.output.resumeCursor!;
-    const input = { runRef, outputCursor: cursor, waitMs: 0, includeReasoning: false };
+    const input = {
+      runRef,
+      outputCursor: cursor,
+      waitMs: 0,
+      maxOutputChars: 16_384,
+      includeReasoning: false,
+    };
     assert.equal((await service.get(input)).output.text, '');
     query('UPDATE messages SET content=content || ? WHERE id=?', ' suffix', assistantId);
     assert.equal((await service.get(input)).output.text, ' suffix');
@@ -409,7 +436,8 @@ test('MCP returns persisted running output and a reusable tail cursor without tr
       (error) => error instanceof McpError && error.detail.code === 'OUTPUT_CHANGED',
     );
     assert.equal(
-      (await service.get({ runRef, waitMs: 0, includeReasoning: false })).output.text,
+      (await service.get({ runRef, waitMs: 0, maxOutputChars: 16_384, includeReasoning: false }))
+        .output.text,
       'saved prefix suffix',
     );
   } finally {
@@ -513,6 +541,218 @@ test('schema 3 progress storage is added only offline, without fabricated histor
     initializeConversation(storage.sql, false);
     assert.equal(query('SELECT * FROM generation_progress').toArray().length, 0);
     assert.ok(patch.some(({ sql }) => sql.includes('generation_progress')));
+  } finally {
+    db.close();
+  }
+});
+
+test('MCP inline documents validate UTF-8 text limits and mutual exclusions', () => {
+  const base = {
+    requestId: crypto.randomUUID(),
+    prompt: 'Review',
+    documents: [{ name: '1021.typ', text: '= Draft' }],
+  };
+  assert.equal(v.safeParse(chatSchema, { ...base, prompt: '' }).success, true);
+  assert.equal(v.safeParse(chatSchema, { ...base, waitMs: 0, maxOutputChars: 4096 }).success, true);
+  for (const extra of [
+    { uploadRef: 'upload1_x' },
+    { attachments: [{ attachmentRef: 'attachment1_x' }] },
+    { continueAnswer: true, continuation: 'continue1_x' },
+    { documents: [{ name: 'image.png', text: 'x', mediaType: 'image/png' }] },
+    { documents: [{ name: 'empty.typ', text: '' }] },
+    { documents: [{ name: 'huge.typ', text: 'a'.repeat(256 * 1024 + 1) }] },
+    {
+      documents: Array.from({ length: 5 }, (_, index) => ({
+        name: `${index}.typ`,
+        text: 'a'.repeat(220 * 1024),
+      })),
+    },
+  ])
+    assert.equal(v.safeParse(chatSchema, { ...base, ...extra }).success, false);
+  assert.equal(
+    v.safeParse(chatSchema, {
+      ...base,
+      continuation: 'continue1_x',
+      conversationRef: 'conversation1_x',
+    }).success,
+    false,
+  );
+  assert.equal(v.safeParse(chatSchema, { ...base, branch: 'latest_completed' }).success, false);
+  assert.equal(
+    v.safeParse(chatSchema, {
+      ...base,
+      conversationRef: encodeRef('conversation1', [crypto.randomUUID()]),
+      branch: 'latest_completed',
+    }).success,
+    true,
+  );
+});
+
+test('MCP conversationRef freezes the selected parent and inherits an enabled model for direct citations', () => {
+  const { db, query, storage } = database();
+  try {
+    query(MCP_REQUESTS_SCHEMA);
+    query(MCP_GRANTS_SCHEMA);
+    query(MCP_KEYS_SCHEMA);
+    const env = {
+      AI_PROVIDER: 'openai-chat',
+      AI_BASE_URL: 'https://private.example/v1',
+      AI_MODEL: 'test-model',
+      AI_API_KEY: 'private-key',
+      SYSTEM_PROMPT: 'default',
+    } as Env;
+    const settings = defaultProviderSettings(env),
+      conversationId = crypto.randomUUID(),
+      parentId = crypto.randomUUID();
+    const providers = {
+      providerSettingsData: () => settings,
+      providerConfig: (selection: Parameters<typeof runtimeProviderConfig>[1]) =>
+        runtimeProviderConfig(settings, selection),
+      titleConfig: () => null,
+    } as unknown as ProviderSettingsStore;
+    const store = new McpRequests(
+      storage,
+      providers,
+      () => [],
+      env,
+      () => true,
+      () => true,
+      () => undefined,
+    );
+    const input = v.parse(chatSchema, {
+      requestId: crypto.randomUUID(),
+      conversationRef: encodeRef('conversation1', [conversationId]),
+      branch: 'latest_completed',
+      prompt: 'continue discussion',
+      waitMs: 0,
+    });
+    const target = {
+      conversationId,
+      parentId,
+      continuation: null,
+      modelId: 'test-model',
+      providerId: settings.providers[0].id,
+    };
+    const first = store.prepare('one', input, undefined, undefined, false, target);
+    assert.equal(first.conversationId, conversationId);
+    assert.equal(first.prepared!.input.parentId, parentId);
+    assert.equal(first.model.id, 'test-model');
+    const replay = store.prepare('one', input, undefined, undefined, false, {
+      ...target,
+      parentId: crypto.randomUUID(),
+    });
+    assert.equal(replay.prepared!.input.parentId, parentId);
+    assert.equal(replay.prepared!.config !== undefined, true);
+  } finally {
+    db.close();
+  }
+});
+
+test('MCP inline document batches reuse identities on retry and reject changed content', async () => {
+  const { db, query, storage } = database();
+  try {
+    db.exec(MCP_ATTACHMENTS_SCHEMA);
+    const conversationId = crypto.randomUUID(),
+      conversations = new Set<string>([conversationId]),
+      attachmentIds = new Set<string>(),
+      registered = new Set<string>();
+    const parsed = (id: string) => {
+      const row = query<{ payload: string }>(
+        'SELECT payload FROM mcp_upload_files WHERE attachmentId=?',
+        id,
+      ).toArray()[0];
+      const data = JSON.parse(row.payload) as { name: string; mediaType: string };
+      return {
+        attachmentId: id,
+        name: data.name,
+        mediaType: data.mediaType,
+        characters: 5,
+        textSha256: 'a'.repeat(64),
+        version: 'text-v1',
+      };
+    };
+    const attachments = {
+      register(_conversationId: string, input: { id: string }) {
+        attachmentIds.add(input.id);
+        registered.add(input.id);
+      },
+      async upload() {},
+      documents: {
+        async parse() {
+          return undefined;
+        },
+        parsedReference(_conversationId: string, id: string) {
+          return registered.has(id) ? parsed(id) : null;
+        },
+      },
+      metadata() {
+        return { status: 'ready', error: null };
+      },
+      async uploaded() {
+        return true;
+      },
+      async receive() {},
+    };
+    const files = new McpAttachments(
+      storage,
+      attachments as never,
+      undefined,
+      'https://everchat.test',
+      () => true,
+      (id) => conversations.has(id),
+      (id) => conversations.add(id),
+      () => undefined,
+      () => ({}) as never,
+      async () => undefined,
+    );
+    const input = v.parse(chatSchema, {
+      requestId: crypto.randomUUID(),
+      modelRef: encodeRef('model1', [crypto.randomUUID(), 'model']),
+      prompt: 'Review',
+      documents: [
+        { name: '1021.typ', text: '= Draft\nHello' },
+        { name: 'semantics.md', text: 'Definitions', mediaType: 'text/markdown' },
+      ],
+      waitMs: 0,
+    });
+    const target = { conversationId, parentId: null, continuation: null };
+    const first = await files.putInline('one', input, target);
+    assert.equal(first!.selections.length, 2);
+    assert.ok(first!.selections.every((selection) => selection.inputMode === 'inline'));
+    const repeated = await files.putInline('one', input, target);
+    assert.deepEqual(repeated, first);
+    assert.equal(attachmentIds.size, 2);
+    assert.equal(
+      query<{ count: number }>('SELECT COUNT(*) AS count FROM mcp_upload_files').one().count,
+      2,
+    );
+    await assert.rejects(
+      () =>
+        files.putInline(
+          'one',
+          v.parse(chatSchema, {
+            requestId: input.requestId,
+            modelRef: encodeRef('model1', [crypto.randomUUID(), 'model']),
+            prompt: 'Review',
+            documents: [{ name: '1021.typ', text: 'changed' }],
+            waitMs: 0,
+          }),
+          target,
+        ),
+      (error) => error instanceof McpError && error.detail.code === 'IDEMPOTENCY_CONFLICT',
+    );
+    const resolved = await files.resolve(
+      'one',
+      {
+        requestId: input.requestId,
+        uploadRef: first!.uploadRef,
+        attachments: first!.selections,
+      },
+      target,
+    );
+    assert.equal(resolved!.files.length, 2);
+    assert.ok(resolved!.files.every((file) => file.inputMode === 'inline'));
+    assert.equal(Object.keys(resolved!.materialBindings).length, 2);
   } finally {
     db.close();
   }

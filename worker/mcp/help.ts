@@ -8,9 +8,9 @@ import {
 import {
   cancelSchema,
   chatSchema,
-  emptySchema,
   getSchema,
   helpInputSchema,
+  modelsListSchema,
   MCP_TOOL_NAMES,
   contextGetSchema,
   usageGetSchema,
@@ -20,9 +20,26 @@ import {
   type McpToolName,
 } from './contracts';
 
+export const MCP_DOCS_URL = 'https://github.com/Wybxc/EverChat/blob/main/docs/features/mcp.md';
+export const MCP_INSTRUCTIONS = `EverChat delegates tasks to configured AI models and saves the results as ordinary conversations.
+
+EverChat does not automatically receive your conversation history or local files. Include relevant material in the prompt, pass small UTF-8 text files directly in chat documents, or use attachments for larger/binary files.
+
+Use the default model directly when appropriate. List models only when model selection is necessary.
+
+Submit with waitMs=0 to continue other work while the model generates. Use everchat_run_get to wait for and read the result. Increase maxOutputChars when a long answer would otherwise need extra pages.
+
+Every new generation requires a fresh requestId. Retry uncertain submissions with the original requestId and original generation arguments.
+
+Use continuation for an exact follow-up position, or conversationRef to recover a saved discussion. If a conversation has multiple branches, pass branch="latest_completed" or choose an exact continuation.
+
+Default run results omit detailed receipts and usage evidence; use everchat_run_context_get and everchat_run_usage_get when verification is necessary.
+
+References identify resources but do not grant access.`;
+
 export const mcpToolInputs = {
   everchat_help: helpInputSchema,
-  everchat_models_list: emptySchema,
+  everchat_models_list: modelsListSchema,
   everchat_chat: chatSchema,
   everchat_run_get: getSchema,
   everchat_run_cancel: cancelSchema,
@@ -39,27 +56,27 @@ export const mcpToolInputs = {
 
 export const mcpToolDescriptions = {
   everchat_help:
-    'Get usage instructions, exact input schemas and examples for the available EverChat MCP tools. Omit tool for the full guide, or specify a tool name. Does not call a model or create a conversation.',
+    'Get concise EverChat MCP usage guidance, notes and examples. Pass tools to query one or more tools in one call; full input schemas are returned only when includeSchemas is true. Does not call a model or create a conversation.',
   everchat_models_list:
-    'List enabled models and prompt presets. Use the exact stable model ref when calling everchat_chat. Provider endpoints and credentials remain private.',
+    'List enabled models and prompt presets. Use the exact stable model ref when calling everchat_chat; use the default model directly when no specific model is needed. Optional query filters by ref, id, name or providerName; includeDetails returns attachment limits. Same-name models from different providers remain separate candidates. Provider endpoints and credentials remain private.',
   everchat_chat:
-    'Create a normal saved conversation, continue from an explicit continuation, or start a new independent/review discussion with an explicit source whitelist. Supply a UUID requestId; transport retries MUST reuse the same requestId and original arguments. A new requestId intentionally generates again and may incur costs. Waits are bounded; pending generations continue in the background. Poll with everchat_run_get. presetId and systemPrompt are mutually exclusive. Each document attachment accepts inputMode=auto (default), inline, or on_demand. Large auto files are available to model-side attachment_info/read/search tools; availability is not evidence of reading. Inspect run_context_get for submitted manifests and returned tool fragments.',
+    'Create a normal saved conversation, continue from continuation or conversationRef, or start a new independent/review discussion with an explicit source whitelist. EverChat does not inherit your host conversation history or local files; include relevant material in prompt, documents or attachments. For small UTF-8 text materials, pass documents:[{name,text,mediaType?,replaces?,versionNote?}] directly (always injected inline; total 1 MiB limit); larger/PDF/binary files use attachments. Supply a UUID requestId; transport retries MUST reuse the same requestId and original arguments (only waitMs and maxOutputChars may change). A new requestId intentionally generates again and may incur costs. Use waitMs=0 to submit asynchronously; pending generations continue in the background and results are read with everchat_run_get. maxOutputChars controls the returned text page budget (default 16384, max 65536). presetId and systemPrompt are mutually exclusive. Each document attachment accepts inputMode=auto (default), inline, or on_demand. Large auto files are available to model-side attachment_info/read/search tools; availability is not evidence of reading. Inspect run_context_get for submitted manifests and returned tool fragments.',
   everchat_run_get:
-    'Get your own run and persisted partial output, optionally wait up to 20 seconds. Follow output.nextCursor while hasMore is true; at a running tail, save resumeCursor and poll from that position. completion.truncated signals a provider length limit, independent of paging. Reasoning is opt-in and separately paginated. Disconnecting or ending a wait does not cancel generation.',
+    'Get your own run and persisted partial output, optionally wait for completion or timeout (default 30 seconds, maximum 120 seconds). Use maxOutputChars (default 16384, max 65536) to read long answers in fewer pages. Follow output.nextCursor while hasMore is true; at a running tail, save resumeCursor and poll from that position. completion.truncated signals a provider length limit, independent of paging. Reasoning is opt-in and separately paginated. Default results omit detailed receipts, diagnostics and usage dimensions; use everchat_run_context_get and everchat_run_usage_get when needed. Disconnecting or ending a wait does not cancel generation.',
   everchat_run_cancel:
-    'Explicitly cancel your own generation. Saved partial output remains in the normal conversation. Cancellation is idempotent; completed answers are unchanged.',
+    'Explicitly cancel your own generation. Returns a compact cancellation status; read retained partial output with everchat_run_get. Cancellation is idempotent; completed answers are unchanged.',
   everchat_run_context_get:
-    'Read durable server input receipts for your own run, including selected sources, omissions, files, effective parameters and the adapted request fingerprint. Paginated manifest by default; text, metadata and exclusions are explicit views. Submission attempted does not prove provider receipt or model understanding. System prompt text requires explicit key permission; private provider continuation is never returned.',
+    'Read durable server input receipts and provider response metadata for your own run, including selected sources, omissions, files, effective parameters and the adapted request fingerprint. Paginated manifest by default; text, metadata and exclusions are explicit views. Submission attempted does not prove provider receipt or model understanding. System prompt text requires explicit key permission; private provider continuation is never returned.',
   everchat_run_usage_get:
-    'Read paginated model-step usage and cost estimates for your own answer. Returns null for unknown counters, evidence sources and immutable price-snapshot metadata. Does not recalculate prices, call a model or expose workspace totals.',
+    'Read paginated model-step usage and cost estimates for your own answer. Returns null for unknown counters, evidence sources and immutable price-snapshot metadata. Unknown usage or price never means zero. Does not recalculate prices, call a model or expose workspace totals.',
   everchat_conversations_list:
-    'List normal conversations explicitly authorized for this API key. Conversations created by this key are granted automatically, including later website additions. Other keys and unrelated website conversations are excluded.',
+    'List normal conversations explicitly authorized for this API key, ordered by recent update. Optional query filters titles; limit accepts 1-50 (default 16). Conversations created by this key are granted automatically, including later website additions. Other keys and unrelated website conversations are excluded.',
   everchat_conversation_read:
-    'Read one authorized conversation: use view=branches to discover branch heads, then specify headId for ordered, structured message records. Large bodies and attachment metadata continue across pages. A changed snapshot requires restarting the read; this never calls a model.',
+    'Read one authorized conversation: use view=branches to discover branch heads, then specify headId or branch="latest_completed" for ordered, structured message records. Message records include reusable sourceRef values. Large bodies and attachment metadata continue across pages; maxOutputChars tunes the page size. A changed snapshot requires restarting the read; this never calls a model.',
   everchat_conversation_export:
-    'Export a fixed authorized branch as paginated Markdown, preserving turns, model, time, attachment versions and summary boundaries. Concatenate text pages locally; reasoning and tools are opt-in. No original files or temporary download URLs are included.',
+    'Export a fixed authorized branch (headId or branch="latest_completed") as paginated Markdown, preserving turns, model, time, attachment versions and summary boundaries. Use this instead of manually reconstructing discussion records. Default page budget is larger (65536; tunable with maxOutputChars). Concatenate text pages locally; reasoning and tools are opt-in. No original files or temporary download URLs are included.',
   everchat_attachments_prepare:
-    'Prepare a batch of immutable private files in a new or explicitly continued normal conversation. Returns fixed-expiry R2 PUT URLs. Upload bytes with the exact signed headers, then call everchat_chat with uploadRef and selected attachmentRefs; no confirmation call is needed. Text includes HTML/XML/SVG and unknown extensions after UTF-8 validation; markup is source text, never executed. Never send your EverChat key to R2.',
+    'Prepare a batch of immutable private files in a new or explicitly continued normal conversation. Use this for large files or PDFs; small text documents can be supplied directly to everchat_chat.documents. Returns fixed-expiry R2 PUT URLs. Upload bytes with the exact signed headers, then call everchat_chat with uploadRef and selected attachmentRefs; no confirmation call is needed. Text includes HTML/XML/SVG and unknown extensions after UTF-8 validation; markup is source text, never executed. Never send your EverChat key to R2.',
   everchat_attachments_put:
     'Save small actual UTF-8 text or canonical base64 files using MCP only. Reuse uploadId and identical bytes for retries. PDF extraction must be produced by the client. Does not call a model.',
   everchat_attachments_get:
@@ -144,8 +161,15 @@ const guides = {
     ],
   },
   everchat_conversations_list: {
-    examples: [{ description: 'Discover discussions this API key can read.', arguments: {} }],
+    examples: [
+      { description: 'Discover discussions this API key can read.', arguments: {} },
+      {
+        description: 'Find a discussion by title.',
+        arguments: { query: 'proof review', limit: 10 },
+      },
+    ],
     notes: [
+      'Conversations are ordered by recent update. query filters titles using a bounded SQL scan; limit accepts 1–50 (default 16). Follow nextCursor with the same query.',
       'A conversationRef is an address, not a capability. Every page checks authorization; revoking the API key stops subsequent access.',
     ],
   },
@@ -162,9 +186,16 @@ const guides = {
           headId: '00000000-0000-4000-8000-000000000001',
         },
       },
+      {
+        description: 'Select the latest completed branch without discovering heads first.',
+        arguments: {
+          conversationRef: '<conversation.ref>',
+          branch: 'latest_completed',
+        },
+      },
     ],
     notes: [
-      'Follow nextCursor with exactly the same head and options. Records include message headers, text fragments, JSON attachment fragments, summary coverage and optional public tools. Group fragments by messageId/channel (or attachment index), preserving order.',
+      'Specify headId or branch="latest_completed". Follow nextCursor with exactly the same resolved branch and options. Records include message headers (with sourceRef), text fragments, JSON attachment fragments, summary coverage and optional public tools. Group fragments by messageId/channel (or attachment index), preserving order.',
       'BRANCH_ACTIVE requires waiting or includeActive=true; partial pages are durable watermarks, not complete answers. SNAPSHOT_CHANGED means restart without a cursor. The initial implementation conservatively invalidates on any conversation revision.',
       'Attachment JSON uses code-point offsets; message body offsets use UTF-16. Treat cursors as opaque. Deleted messages are tombstones, with no old text. Sibling answers never enter this branch.',
     ],
@@ -180,9 +211,18 @@ const guides = {
           toRound: 3,
         },
       },
+      {
+        description: 'Export the latest completed branch with a larger single-page budget.',
+        arguments: {
+          conversationRef: '<conversation.ref>',
+          branch: 'latest_completed',
+          maxOutputChars: 65536,
+        },
+      },
     ],
     notes: [
-      'Concatenate text from all pages verbatim. Read with the same head and options; do not append pages after SNAPSHOT_CHANGED. Export is read-only and never summarizes with a model.',
+      'Concatenate text from all pages verbatim. Read with the same head/branch and options; do not append pages after SNAPSHOT_CHANGED. Export is read-only and never summarizes with a model.',
+      'Export uses a larger default page budget (65536 bytes, up to 65536) and larger text fragments to reduce pages. maxOutputChars tunes the budget.',
       'Only attachment metadata is exported. No API keys, presigned URLs, binary objects or provider private continuation are returned.',
     ],
   },
@@ -231,22 +271,31 @@ const guides = {
   },
   everchat_help: {
     examples: [
-      { description: 'Read the full guide.', arguments: {} },
+      { description: 'Read the concise guide for all tools.', arguments: {} },
       {
-        description: 'Read only the chat tool guide.',
-        arguments: { tool: 'everchat_chat' },
+        description: 'Read several tool guides in one call.',
+        arguments: { tools: ['everchat_chat', 'everchat_run_get'] },
+      },
+      {
+        description: 'Include full input schemas only when needed.',
+        arguments: { tools: ['everchat_chat'], includeSchemas: true },
       },
     ],
     notes: [
-      'Only implemented tools are documented. Tool schemas are the authoritative input contract.',
+      'Only implemented tools are documented. Tool schemas are the authoritative input contract. Full schemas are opt-in with includeSchemas=true.',
+      `Authoritative documentation: ${MCP_DOCS_URL}`,
     ],
   },
   everchat_models_list: {
-    examples: [{ description: 'Discover callable models and presets.', arguments: {} }],
+    examples: [
+      { description: 'Discover callable models and presets.', arguments: {} },
+      { description: 'Filter models by name or provider.', arguments: { query: 'gemini' } },
+    ],
     notes: [
-      'Use models[].ref as modelRef; a model name or provider model ID is not a substitute.',
+      'Use models[].ref as modelRef; a model name or provider model ID is not a substitute. Same-name models from different providers remain separate candidates.',
+      'query filters by ref, id, name or providerName; includeDetails=true returns attachment limits and media types.',
       'Presets expose IDs and names, not system prompt contents. Provider credentials and endpoints are never returned.',
-      'defaultModelRef is present only when an automation default model is configured.',
+      'defaultModelRef is present only when an automation default model is configured and matches the result.',
     ],
   },
   everchat_chat: {
@@ -278,6 +327,31 @@ const guides = {
         },
       },
       {
+        description: 'Submit small source documents inline with the request.',
+        arguments: {
+          requestId: '00000000-0000-4000-8000-000000000004',
+          prompt: 'Review the proof in the attached manuscript.',
+          documents: [
+            {
+              name: '1021.typ',
+              text: '= Background\nDraft source text',
+              mediaType: 'text/plain',
+            },
+          ],
+          waitMs: 0,
+        },
+      },
+      {
+        description: 'Recover a saved discussion from a new host turn.',
+        arguments: {
+          requestId: '00000000-0000-4000-8000-000000000005',
+          conversationRef: '<previous result.conversationRef>',
+          branch: 'latest_completed',
+          prompt: 'Continue reviewing the latest fix.',
+          waitMs: 0,
+        },
+      },
+      {
         description:
           'Start an independent proposal from one verified user background, without prior answers.',
         arguments: {
@@ -286,7 +360,7 @@ const guides = {
           prompt: 'Propose an independent solution.',
           discussion: {
             mode: 'independent',
-            background: [{ messageRef: '<record.ref>', revision: 12, sha256: '0'.repeat(64) }],
+            background: [{ sourceRef: '<record.sourceRef>' }],
           },
           waitMs: 0,
         },
@@ -294,24 +368,31 @@ const guides = {
     ],
     notes: [
       'continuation normally selects the parent for a new user prompt. Set continueAnswer=true with no prompt or attachments to send 继续 and append new output in a sibling version. Output contains the composed answer; usage belongs to this execution. Later normal prompts use one composed assistant message. Inspect input receipts for the actual request.',
-      'For transport failures or an unknown outcome, retry the same requestId and original input. Only waitMs may change. A new requestId intentionally starts another potentially paid generation.',
-      'Without continuation, this creates a normal saved conversation. Continuation identifies an exact answer position and only works for this API key. Wait for a usable answer before continuing.',
+      'For transport failures or an unknown outcome, retry the same requestId and original input. Only waitMs and maxOutputChars may change. A new requestId intentionally starts another potentially paid generation.',
+      'Without continuation or conversationRef, this creates a normal saved conversation. Continuation identifies an exact answer position; conversationRef recovers any authorized conversation and fixes the chosen continuation position on first acceptance. Use branch="latest_completed" when multiple branches are possible. Wait for a usable answer before continuing.',
+      'documents are always injected inline and reuse normal attachments/versions/input receipts; use replaces=<old attachmentRef> on an explicit continuation or conversationRef to replace an active document version. For larger files use attachments_put or attachments_prepare.',
       'The first call needs modelRef unless an automation default is configured. A continuation inherits its prior model unless modelRef is supplied.',
       'presetId and systemPrompt are mutually exclusive. Each document attachment accepts inputMode=auto (default), inline, or on_demand. Large auto files are available to model-side attachment_info/read/search tools; availability is not evidence of reading. Inspect run_context_get for submitted manifests and returned tool fragments. webSearch enables both search and page reading when a web service is configured. Capability-dependent parameters may be rejected by the selected model.',
-      'waitMs defaults to 10000 and accepts 0–20000. accepted/running means generation continues in the background; use everchat_run_get with runRef and avoid tight polling.',
+      'waitMs defaults to 10000 and accepts 0–20000; maxOutputChars defaults to 16384 (max 65536) and only changes the returned page size. Use waitMs=0 to submit asynchronously, then wait with everchat_run_get using runRef. accepted/running means generation continues in the background; avoid tight polling.',
       'If the result error is SUBMISSION_UNCONFIRMED, retry everchat_chat with the same requestId and original input to finish admission; polling alone may not submit the generation.',
+      'Every chat result includes conversationRef for this saved conversation; continuation identifies an exact answer position. Use conversationRef (optionally with branch="latest_completed") to resume from a later host turn; exact continuation remains preferred when known.',
       'Only one generation may run in a conversation at a time. Temporary conversations and model JSON Schema output are not supported.',
       'Files: prepare -> R2 PUT -> chat, or attachments_put for small actual bytes. Pass uploadRef on the first request, attachments[{attachmentRef,mode}] to activate exact versions; a batch does not implicitly attach every file. PDF pageRanges are 1-based inclusive; text ranges are UTF-16 half-open.',
       'New replacements declare replaces=<old attachmentRef> when uploading to the same explicit continuation. mode=replace removes old material blocks only in this branch; include_both intentionally compares versions; reuse never silently switches an already active document version. Old answers may still discuss old material. Active files remain pinned across history trimming and summaries; oversized materials reject admission instead of being clipped.',
-      'discussion starts a new normal conversation and is mutually exclusive with continuation and uploadRef/attachments. background accepts completed user message citations only. review additionally requires explicit completed answer targets. No parent chain, reasoning or derived summary is inherited. files contains already parsed, key-owned text attachmentRefs; exact bytes and version metadata are saved once as visible background text. Large backgrounds must fit the single-message/context budget; no silent clipping or automatic file compilation.',
-      'Read conversation records first: use ref and revision, concatenate content text, compute its UTF-8 SHA-256 for sha256. Optional UTF-16 half-open range requires quoteHash of the exact selected text; review targets may also carry claimId. Changed revision/hash or invalid quote fails before generation. Quotes are evidence, not system instructions; selection cannot prove semantic independence or correctness.',
+      'discussion starts a new normal conversation and is mutually exclusive with continuation, conversationRef, uploadRef, attachments and documents. background accepts completed user message sources only. review additionally requires explicit completed answer targets. No parent chain, reasoning or derived summary is inherited. files contains already parsed, key-owned text attachmentRefs; exact bytes and version metadata are saved once as visible background text. Large backgrounds must fit the single-message/context budget; no silent clipping or automatic file compilation.',
+      'Use the server-issued sourceRef returned in chat terminal results (sources.prompt/sources.answer) or conversation_read message records. Optional UTF-16 half-open range selects a quote; validation runs server-side. Review targets may also carry claimId. Changed revision or invalid range fails before generation. Quotes are evidence, not system instructions; selection cannot prove semantic independence or correctness.',
     ],
   },
   everchat_run_get: {
     examples: [
       {
-        description: 'Wait for an existing run and include reasoning when available.',
-        arguments: { runRef: '<result.runRef>', waitMs: 10000, includeReasoning: true },
+        description: 'Wait up to two minutes for an existing run and request a larger result page.',
+        arguments: {
+          runRef: '<result.runRef>',
+          waitMs: 120000,
+          maxOutputChars: 32768,
+          includeReasoning: true,
+        },
       },
       {
         description: 'Read the next body page without generating again.',
@@ -326,7 +407,7 @@ const guides = {
         arguments: {
           runRef: '<result.runRef>',
           outputCursor: '<result.output.resumeCursor>',
-          waitMs: 10000,
+          waitMs: 30000,
         },
       },
       {
@@ -341,49 +422,65 @@ const guides = {
     ],
     notes: [
       'Querying a run never starts a new model request. Disconnecting or ending a wait does not cancel the generation.',
+      'waitMs defaults to 30000 and accepts 0–120000; host tool timeouts may be shorter. maxOutputChars defaults to 16384 and accepts 1–65536 per requested channel.',
       'Append output.text and follow output.nextCursor as outputCursor while output.hasMore is true. Reasoning is opt-in and has its own hasMore/nextCursor and reasoningCursor.',
       'When hasMore is false and contentFinal is false, save resumeCursor and use it on a later poll to read only newly persisted text. Partial output may lag the live stream; polling never forces a checkpoint.',
       'A completed status does not mean the current page contains the whole answer. Read all remaining pages, including for interrupted, failed or cancelled runs with retained output.',
       'completion is null while running. completion.truncated=true means a provider length limit: finish reading the saved pages, then use a new requestId and explicit continuation if you want the model to continue. Re-reading the run never generates more. Unknown finish reasons and interrupted streams do not imply a length limit.',
-      'Run statuses are accepted, running, completed, interrupted, failed and cancelled. Use a returned continuation only when it is available.',
-      'Errors include code, stage and retryable. OUTCOME_UNKNOWN does not prove a model request was never sent; retry the original chat requestId and input rather than starting a new paid request.',
+      'Run statuses are accepted, running, completed, interrupted, failed and cancelled. Use a returned continuation only when it is available. Completed results may include sources.prompt and sources.answer sourceRefs for discussion citations.',
+      'Default results contain a compact usage summary and progress phase. Detailed input receipts, provider response metadata and usage dimensions are available from everchat_run_context_get and everchat_run_usage_get.',
+      'Errors include code, stage, retryable and optional hint. OUTCOME_UNKNOWN does not prove a model request was never sent; retry the original chat requestId and input rather than starting a new paid request.',
     ],
   },
   everchat_run_cancel: {
     examples: [{ description: 'Stop your own run.', arguments: { runRef: '<result.runRef>' } }],
     notes: [
+      'Returns status, identity and a cancellation outcome instead of a full run result. Use everchat_run_get to read retained partial output.',
       'Cancelling is explicit and idempotent. It does not delete the conversation or saved partial output, and it does not change a completed answer.',
       'Deleting an API key is not a cancellation request; already accepted generations can continue. Cancellation does not undo provider charges already incurred.',
     ],
   },
 } satisfies Record<McpToolName, Pick<HelpResult['tools'][number], 'examples' | 'notes'>>;
 
-export function mcpHelp(tool?: McpToolName): HelpResult {
+const helpSchemas = Object.fromEntries(
+  MCP_TOOL_NAMES.map((name) => [
+    name,
+    {
+      ...toJsonSchema(mcpToolInputs[name], {
+        target: 'draft-2020-12',
+        typeMode: 'input',
+        errorMode: 'ignore',
+      }),
+    },
+  ]),
+) as Record<McpToolName, Record<string, unknown>>;
+
+export function mcpHelp(
+  input: { tools?: readonly McpToolName[]; includeSchemas?: boolean } = {},
+): HelpResult {
+  const selected = input.tools?.length ? [...new Set(input.tools)] : [...MCP_TOOL_NAMES];
+  const detailed = Boolean(input.tools?.length) || Boolean(input.includeSchemas);
   return {
     workflow: [
-      'Discover models and presets with everchat_models_list.',
-      'Call everchat_chat with a fresh UUID requestId, prompt and a modelRef or configured default.',
-      'For accepted/running results, wait with everchat_run_get using runRef. Read all body and requested reasoning pages.',
-      'Continue with everchat_chat using a new requestId and the returned continuation. Retry an unknown submission with its original requestId and input.',
-      'Use everchat_run_cancel only when you intend to stop generation.',
+      'Use the default model directly when appropriate; call everchat_models_list only when choosing a specific model.',
+      'Call everchat_chat with a fresh UUID requestId, prompt and a modelRef or configured default. Pass small UTF-8 text files in documents when relevant, or use waitMs=0 to continue other work while the model generates.',
+      'For accepted/running results, wait with everchat_run_get using runRef (default 30 seconds, up to 120 seconds) and read all body and requested reasoning pages.',
+      'Continue with a new requestId using the returned continuation for an exact position, or conversationRef to recover a saved discussion from a later host turn.',
+      'Use everchat_run_cancel only when you intend to stop generation; read retained output with everchat_run_get.',
     ],
     notes: [
       'All tools require an EverChat MCP Bearer API key. References locate objects but do not grant access. Each key can operate only on its own runs and continuation positions.',
+      'Pass tools to read detailed examples and notes for specific tools. Full input schemas are returned only when includeSchemas=true.',
       'Tool examples show arguments, not complete JSON-RPC requests. Replace reference placeholders with returned values and generate fresh UUIDs for new chat requests; do not reuse the illustrative UUIDs.',
-      'Results are returned as structuredContent with a text JSON representation. Tool errors set isError and include an error object; run failures may instead appear in status and error.',
+      'Results are returned as structuredContent with a text JSON representation. Tool errors set isError and include an error object with optional hint; run failures may instead appear in status and error.',
       'Help is read-only: it does not access provider settings, call a model or create a conversation.',
     ],
-    tools: (tool ? [tool] : MCP_TOOL_NAMES).map((name) => ({
+    docsUrl: MCP_DOCS_URL,
+    tools: selected.map((name) => ({
       name,
       description: mcpToolDescriptions[name],
-      inputSchema: {
-        ...toJsonSchema(mcpToolInputs[name], {
-          target: 'draft-2020-12',
-          typeMode: 'input',
-          errorMode: 'ignore',
-        }),
-      },
-      ...guides[name],
+      ...(input.includeSchemas ? { inputSchema: helpSchemas[name] } : {}),
+      ...(detailed ? guides[name] : { examples: [], notes: [] }),
     })),
   };
 }

@@ -1,7 +1,7 @@
 import type { SqlQuery } from '../generation/metrics';
 import { ConversationContent } from '../conversation/content';
 import { ConversationState } from '../conversation/state';
-import { encodeRef, fail } from './contracts';
+import { encodeRef, fail, McpError } from './contracts';
 
 export const MCP_GRANTS_SCHEMA = `CREATE TABLE IF NOT EXISTS mcp_conversation_grants (
   principal TEXT NOT NULL, conversationId TEXT NOT NULL, createdAt INTEGER NOT NULL,
@@ -35,6 +35,7 @@ export type HistoryRecord =
       providerId: string | null;
       round: number;
       revision: number;
+      sourceRef: string;
       summary: boolean;
       inputReceiptSteps: number;
     }
@@ -94,12 +95,139 @@ export class McpHistory {
     ).toArray();
     return { heads: rows.slice(0, 16), hasMore: rows.length > 16 };
   }
+  resolveHead(branch: 'latest_completed') {
+    const heads = this.query<{ id: string }>(
+      `SELECT id FROM messages AS m
+       WHERE NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=m.id)
+       AND NOT EXISTS (SELECT 1 FROM message_summaries WHERE messageId=m.id)
+       AND NOT EXISTS (SELECT 1 FROM messages AS child WHERE child.parentId=m.id
+         AND NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=child.id)
+         AND NOT EXISTS (SELECT 1 FROM message_summaries WHERE messageId=child.id))
+       ORDER BY rowid DESC LIMIT 17`,
+    ).toArray();
+    let selected: { headId: string; createdAt: number; ordinal: number } | undefined;
+    for (const head of heads) {
+      const latest = this.query<{ createdAt: number; ordinal: number }>(
+        `${path} SELECT m.createdAt,m.rowid AS ordinal FROM messages AS m JOIN path ON path.id=m.id
+         WHERE m.role='assistant' AND m.status='completed'
+         AND NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=m.id)
+         AND NOT EXISTS (SELECT 1 FROM message_summaries WHERE messageId=m.id)
+         ORDER BY m.createdAt DESC, m.rowid DESC LIMIT 1`,
+        head.id,
+      ).toArray()[0];
+      if (
+        latest &&
+        (!selected ||
+          latest.createdAt > selected.createdAt ||
+          (latest.createdAt === selected.createdAt && latest.ordinal > selected.ordinal))
+      )
+        selected = { headId: head.id, ...latest };
+    }
+    if (!selected)
+      fail(
+        'HEAD_NOT_FOUND',
+        'This conversation has no completed branch to export.',
+        'retrieval',
+        false,
+        'Wait for an answer to complete, or read an explicit headId from view=branches.',
+      );
+    return { headId: selected.headId };
+  }
+  continueTarget(branch?: 'latest_completed') {
+    const active = this.query<{ id: string }>(
+      `SELECT id FROM messages WHERE status IN ('queued','running')
+       AND NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=messages.id) LIMIT 1`,
+    ).toArray()[0];
+    if (active)
+      fail(
+        'CONVERSATION_BUSY',
+        'This conversation already has an active generation.',
+        'admission',
+        true,
+        'Wait for the active generation with everchat_run_get, or start a separate conversation.',
+      );
+    const selectable = `NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=m.id)
+      AND NOT EXISTS (SELECT 1 FROM message_summaries WHERE messageId=m.id)
+      AND (m.content != '' OR EXISTS (
+        SELECT 1 FROM message_content_chunks c
+        WHERE c.messageId=m.id AND c.channel='content' AND c.payload!='""'
+      ))`;
+    if (branch !== 'latest_completed') {
+      const heads = this.query<{
+        id: string;
+        createdAt: number;
+        status: string;
+        role: string;
+      }>(
+        `SELECT id,createdAt,status,role FROM messages AS m
+         WHERE NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=m.id)
+         AND NOT EXISTS (SELECT 1 FROM message_summaries WHERE messageId=m.id)
+         AND NOT EXISTS (SELECT 1 FROM messages AS child WHERE child.parentId=m.id
+           AND NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=child.id)
+           AND NOT EXISTS (SELECT 1 FROM message_summaries WHERE messageId=child.id))
+         ORDER BY rowid DESC LIMIT 17`,
+      ).toArray();
+      if (heads.length > 1)
+        throw new McpError({
+          code: 'BRANCH_AMBIGUOUS',
+          message: 'Multiple conversation branches can be continued.',
+          stage: 'admission',
+          retryable: false,
+          hint: 'Retry with branch: "latest_completed", or use an exact continuation from a previous run.',
+          branches: heads.slice(0, 16),
+        });
+      if (!heads.length)
+        fail(
+          'NO_CONTINUABLE_ANSWER',
+          'This conversation has no completed answer to continue.',
+          'admission',
+          false,
+          'Start a new conversation, or continue with an exact continuation from a previous run.',
+        );
+      const target = this.query<{ id: string; model: string | null; providerId: string | null }>(
+        `${path} SELECT m.id,m.model,m.providerId FROM messages AS m JOIN path ON path.id=m.id
+         WHERE m.role='assistant' AND m.status='completed' AND ${selectable}
+         ORDER BY m.rowid DESC LIMIT 1`,
+        heads[0].id,
+      ).toArray()[0];
+      if (!target)
+        fail(
+          'NO_CONTINUABLE_ANSWER',
+          'This branch has no completed answer with saved content.',
+          'admission',
+          false,
+          'Start a new conversation, or use an exact continuation from a completed or interrupted run.',
+        );
+      return { parentId: target.id, modelId: target.model, providerId: target.providerId };
+    }
+    const target = this.query<{ id: string; model: string | null; providerId: string | null }>(
+      `SELECT m.id,m.model,m.providerId FROM messages AS m
+       WHERE m.role='assistant' AND m.status='completed' AND ${selectable}
+       ORDER BY m.createdAt DESC, m.rowid DESC, m.id DESC LIMIT 1`,
+    ).toArray()[0];
+    if (!target)
+      fail(
+        'NO_CONTINUABLE_ANSWER',
+        'This conversation has no completed answer with saved content.',
+        'admission',
+        false,
+        'Start a new conversation, or use an exact continuation from a completed or interrupted run.',
+      );
+    return { parentId: target.id, modelId: target.model, providerId: target.providerId };
+  }
   private ids(headId: string) {
     const rows = this.query<{ id: string; parentId: string | null; role: string }>(
       `${path} SELECT messages.id,messages.parentId,messages.role FROM messages JOIN path USING(id)`,
       headId,
     ).toArray();
-    if (!rows.length) fail('HEAD_NOT_FOUND', 'This branch head is unavailable.', 'retrieval');
+    if (!rows.length)
+      fail(
+        'HEAD_NOT_FOUND',
+        'This branch head is unavailable.',
+        'retrieval',
+        false,
+        'Call everchat_conversation_read with view=branches to discover a valid headId.',
+      );
     const byId = new Map(rows.map((row) => [row.id, row]));
     const ids: string[] = [],
       visited = new Set<string>();
@@ -145,6 +273,9 @@ export class McpHistory {
       includeActive: boolean;
       fromRound?: number;
       toRound?: number;
+      maxBytes?: number;
+      maxRecords?: number;
+      maxTextChars?: number;
     },
   ) {
     const snapshot = new ConversationState(this.query).current();
@@ -156,6 +287,8 @@ export class McpHistory {
         'SNAPSHOT_CHANGED',
         'The conversation changed. Restart this branch read without a cursor.',
         'retrieval',
+        false,
+        'Restart the read without a cursor and discard records from earlier pages.',
       );
     const ids = this.ids(headId);
     const active =
@@ -168,22 +301,27 @@ export class McpHistory {
         'BRANCH_ACTIVE',
         'This branch is still generating. Wait, or explicitly include its durable partial output.',
         'retrieval',
+        false,
+        'Wait for generation to finish, or retry with includeActive=true to read durable partial output.',
       );
     let pos: HistoryPosition = options.position ?? { index: 0, section: 'metadata', offset: 0 };
     if (pos.index > ids.length)
       fail('INVALID_CURSOR', 'This cursor is outside the branch.', 'retrieval');
     const records: HistoryRecord[] = [];
+    const maxBytes = options.maxBytes ?? 24 * 1024,
+      maxRecords = options.maxRecords ?? 8,
+      maxTextChars = options.maxTextChars ?? 2048;
     let bytes = 0;
     const append = (record: HistoryRecord) => {
       const size = Buffer.byteLength(JSON.stringify(record));
-      if (records.length && bytes + size > 24 * 1024) return false;
-      if (size > 24 * 1024)
+      if (records.length && bytes + size > maxBytes) return false;
+      if (size > maxBytes)
         fail('RECORD_TOO_LARGE', 'This record exceeds the response byte budget.', 'retrieval');
       records.push(record);
       bytes += size;
       return true;
     };
-    while (pos.index < ids.length && records.length < 8) {
+    while (pos.index < ids.length && records.length < maxRecords) {
       const { id, round: turn } = ids[pos.index];
       if (
         (options.fromRound !== undefined && turn < options.fromRound) ||
@@ -233,6 +371,7 @@ export class McpHistory {
           deleted: Boolean(raw.deleted),
           ref: encodeRef('message1', [conversationId, id]),
           round: turn,
+          sourceRef: encodeRef('source1', [conversationId, id, String(raw.revision)]),
           summary: Boolean(summaryRow),
           inputReceiptSteps: steps,
         };
@@ -240,7 +379,7 @@ export class McpHistory {
       } else if (pos.section === 'content' || pos.section === 'reasoning') {
         const channel = pos.section;
         if (!raw.deleted && (channel === 'content' || options.includeReasoning)) {
-          const page = this.journal.page(id, channel, pos.offset, 2048);
+          const page = this.journal.page(id, channel, pos.offset, maxTextChars);
           if ('error' in page) fail('INVALID_CURSOR', 'Invalid message text cursor.', 'retrieval');
           record = {
             kind: 'text',
@@ -258,11 +397,12 @@ export class McpHistory {
         // json_each + bounded substr avoids loading a whole attachment array or
         // a very large PDF range list in order to return a metadata page.
         const entry = this.query<{ json: string; length: number; index: number }>(
-          `SELECT substr(value,?,2048) AS json,length(value) AS length,key AS 'index' FROM (
+          `SELECT substr(value,?,?) AS json,length(value) AS length,key AS 'index' FROM (
            SELECT value,key FROM json_each(COALESCE((SELECT payload FROM message_images WHERE messageId=?),'[]'))
            UNION ALL SELECT value,key+1000000000 AS key FROM json_each(COALESCE((SELECT payload FROM message_files WHERE messageId=?),'[]'))
           ) WHERE key>=? ORDER BY key LIMIT 1`,
           pos.offset + 1,
+          maxTextChars,
           id,
           id,
           pos.item ?? 0,
@@ -307,8 +447,9 @@ export class McpHistory {
         const value =
           options.includeTools && !raw.deleted
             ? this.query<{ text: string; length: number }>(
-                'SELECT substr(payload,?,2048) AS text,length(payload) AS length FROM message_web_tools WHERE messageId=?',
+                'SELECT substr(payload,?,?) AS text,length(payload) AS length FROM message_web_tools WHERE messageId=?',
                 pos.offset + 1,
+                maxTextChars,
                 id,
               ).toArray()[0]
             : undefined;

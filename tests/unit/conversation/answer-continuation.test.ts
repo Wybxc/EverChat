@@ -534,9 +534,7 @@ test('explicit MCP review and public sharing resolve the same full answer after 
     f.query('INSERT INTO message_deletions VALUES (?,?)', source.id, 2);
     f.query('INSERT INTO message_versions VALUES (?,?)', next.id, 3);
     const citation = {
-      messageRef: encodeRef('message1', [crypto.randomUUID(), next.id]),
-      revision: 3,
-      sha256: createHash('sha256').update(messageText(next)).digest('hex'),
+      sourceRef: encodeRef('source1', [crypto.randomUUID(), next.id, '3']),
     };
     assert.equal(discussionSource(f.query, next.id, citation, true).text, '前缀续写😀');
     const blocks = [...projectShare(f.messages.forHead(next.id), next.id).blocks()];
