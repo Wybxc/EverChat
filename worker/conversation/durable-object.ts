@@ -2,10 +2,15 @@ import { ATTACHMENT_TOOL_NAMES } from '../../shared/attachments/tools';
 import { hasOnDemandFiles } from '../../shared/attachments/input-mode';
 import { AttachmentToolRunner, ATTACHMENT_TOOL_JOBS_SCHEMA } from '../attachments/tool-runner';
 import { DurableObject } from 'cloudflare:workers';
-import { readMcpStatus } from '../mcp/conversation';
+import {
+  mcpAssistantExists,
+  readMcpPageMeta,
+  readMcpRunState,
+  readMcpStatus,
+} from '../mcp/conversation';
 import type { DocumentPart } from '../../shared/attachments/documents';
 import { McpHistory } from '../mcp/history';
-import { McpError, type McpFailure } from '../mcp/contracts';
+import { encodeRef, McpError, type McpFailure } from '../mcp/contracts';
 import { discussionSource } from '../mcp/discussion';
 import type { DiscussionCitation } from '../mcp/discussion-contracts';
 import {
@@ -859,6 +864,24 @@ export class Conversation extends DurableObject<Env> {
   mcpStatus(assistantId: string) {
     return this.deletedAt ? null : readMcpStatus(this.query.bind(this), assistantId);
   }
+  mcpSourceRefs(conversationId: string, messageIds: string[]) {
+    if (this.deletedAt) return null;
+    const refs: Record<string, string> = {};
+    for (const id of messageIds) {
+      const row = this.query<{ revision: number }>(
+        `SELECT COALESCE((SELECT version FROM message_versions WHERE messageId=m.id),0) AS revision
+         FROM messages AS m WHERE m.id=?
+         AND NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=m.id)
+         AND NOT EXISTS (SELECT 1 FROM message_summaries WHERE messageId=m.id)`,
+        id,
+      ).toArray()[0];
+      if (row) refs[id] = encodeRef('source1', [conversationId, id, String(row.revision)]);
+    }
+    return refs;
+  }
+  mcpRunState(assistantId: string) {
+    return this.deletedAt ? null : readMcpRunState(this.query.bind(this), assistantId);
+  }
   mcpDiscussionSource(
     messageId: string,
     citation: DiscussionCitation,
@@ -875,6 +898,24 @@ export class Conversation extends DurableObject<Env> {
   mcpBranches(after: number) {
     return this.deletedAt ? null : new McpHistory(this.query.bind(this)).branches(after);
   }
+  mcpResolveHead(branch: 'latest_completed') {
+    if (this.deletedAt) return null;
+    try {
+      return { value: new McpHistory(this.query.bind(this)).resolveHead(branch) };
+    } catch (error) {
+      if (error instanceof McpError) return { error: error.detail };
+      throw error;
+    }
+  }
+  mcpContinueTarget(branch?: 'latest_completed') {
+    if (this.deletedAt) return null;
+    try {
+      return { value: new McpHistory(this.query.bind(this)).continueTarget(branch) };
+    } catch (error) {
+      if (error instanceof McpError) return { error: error.detail };
+      throw error;
+    }
+  }
   mcpHistory(conversationId: string, headId: string, options: Parameters<McpHistory['read']>[2]) {
     if (this.deletedAt) return null;
     try {
@@ -885,15 +926,15 @@ export class Conversation extends DurableObject<Env> {
     }
   }
   mcpContextPage(assistantId: string, round: number, offset: number) {
-    if (this.deletedAt || !readMcpStatus(this.query.bind(this), assistantId)) return null;
+    if (this.deletedAt || !mcpAssistantExists(this.query.bind(this), assistantId)) return null;
     return this.inputReceipts.page(assistantId, round, offset);
   }
   mcpContextExclusions(assistantId: string, offset: number) {
-    if (this.deletedAt || !readMcpStatus(this.query.bind(this), assistantId)) return null;
+    if (this.deletedAt || !mcpAssistantExists(this.query.bind(this), assistantId)) return null;
     return this.inputReceipts.exclusions(assistantId, offset);
   }
   mcpContextMetadata(assistantId: string, round: number, ordinal: number, offset: number) {
-    if (this.deletedAt || !readMcpStatus(this.query.bind(this), assistantId)) return null;
+    if (this.deletedAt || !mcpAssistantExists(this.query.bind(this), assistantId)) return null;
     return this.inputReceipts.metadata(assistantId, round, ordinal, offset);
   }
   mcpContextText(
@@ -903,7 +944,7 @@ export class Conversation extends DurableObject<Env> {
     offset: number,
     allowSystem = false,
   ) {
-    if (this.deletedAt || !readMcpStatus(this.query.bind(this), assistantId)) return null;
+    if (this.deletedAt || !mcpAssistantExists(this.query.bind(this), assistantId)) return null;
     return this.inputReceipts.text(
       assistantId,
       round,
@@ -933,20 +974,24 @@ export class Conversation extends DurableObject<Env> {
     channel: 'content' | 'reasoning',
     offset: number,
     expectedEpoch?: number,
+    limit?: number,
   ) {
-    if (this.deletedAt) return null;
-    const state = readMcpStatus(this.query.bind(this), assistantId);
-    if (!state) return null;
-    const epoch = state.progress?.[channel].epoch ?? 0;
-    if (expectedEpoch !== undefined && expectedEpoch !== epoch)
+    if (this.deletedAt || !mcpAssistantExists(this.query.bind(this), assistantId)) return null;
+    const meta = readMcpPageMeta(this.query.bind(this), assistantId, channel);
+    if (expectedEpoch !== undefined && expectedEpoch !== meta.epoch)
       return { error: 'output_changed' as const };
-    const page = new ConversationContent(this.query.bind(this)).page(assistantId, channel, offset);
+    const page = new ConversationContent(this.query.bind(this)).page(
+      assistantId,
+      channel,
+      offset,
+      limit,
+    );
     if (page.error) return { error: page.error };
     return {
       ...page,
-      epoch,
-      persistedAt: state.progress?.persistedAt ?? null,
-      revision: state.progress?.revision ?? null,
+      epoch: meta.epoch,
+      persistedAt: meta.persistedAt,
+      revision: meta.revision,
     };
   }
   async submit(

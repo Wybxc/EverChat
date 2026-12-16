@@ -12,7 +12,7 @@ import { readErrorIssue } from '../../shared/errors/descriptor';
 import { MAX_MESSAGE_TEXT_BYTES } from '../../shared/conversation/limits';
 import { decodeRef, encodeRef, fail, McpError, type ChatArguments } from './contracts';
 import { mcpRevoked } from './principal';
-import type { McpRecord } from './store';
+import type { ChatTarget, McpRecord } from './store';
 import type { MaterialBinding } from '../../shared/attachments/materials';
 import type {
   AttachmentsPrepareArguments,
@@ -68,6 +68,13 @@ type Part = {
   cleaned: number;
 } & Record<string, SqlStorageValue>;
 const hash = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+export function derivedUuid(seed: string) {
+  const value = hash(seed).slice(0, 32).split('');
+  value[12] = '4';
+  value[16] = '8';
+  const text = value.join('');
+  return `${text.slice(0, 8)}-${text.slice(8, 12)}-${text.slice(12, 16)}-${text.slice(16, 20)}-${text.slice(20)}`;
+}
 export type ResolvedAttachments = {
   conversationId: string;
   parentId: string | null;
@@ -144,7 +151,16 @@ export class McpAttachments {
     const batch = this.batch(principal, encodeRef('upload1', [conversationId, row.uploadId]));
     return { row, batch, data: JSON.parse(row.payload) as FileData };
   }
-  private parent(principal: string, continuation?: string) {
+  private parent(principal: string, continuation?: string, target?: ChatTarget) {
+    if (target) {
+      if (!this.exists(target.conversationId))
+        fail(
+          'PARENT_UNAVAILABLE',
+          'This conversation is unavailable to this API key.',
+          'authorization',
+        );
+      return { conversationId: target.conversationId, parentId: target.parentId };
+    }
     if (!continuation) return null;
     const [conversationId, requestId, assistantId] = decodeRef('continue1', continuation, 3),
       parent = this.request(principal, requestId);
@@ -161,10 +177,26 @@ export class McpAttachments {
       );
     return { conversationId, parentId: assistantId };
   }
-  private register(principal: string, input: AttachmentsPrepareArguments, direct: boolean) {
+  private register(
+    principal: string,
+    input: AttachmentsPrepareArguments,
+    direct: boolean,
+    target?: ChatTarget,
+  ) {
     this.authorize(principal);
     const fingerprint = hash(
-      JSON.stringify({ continuation: input.continuation ?? null, direct, files: input.files }),
+      JSON.stringify({
+        continuation: input.continuation ?? null,
+        target: target
+          ? {
+              conversationId: target.conversationId,
+              parentId: target.parentId,
+              continuation: target.continuation,
+            }
+          : null,
+        direct,
+        files: input.files,
+      }),
     );
     return this.storage.transactionSync(() => {
       const old = this.storage.sql
@@ -184,7 +216,7 @@ export class McpAttachments {
       }
       if (new Set(input.files.map((f) => f.clientFileId)).size !== input.files.length)
         fail('INVALID_ARGUMENT', 'clientFileId values must be unique.');
-      const parent = this.parent(principal, input.continuation),
+      const parent = this.parent(principal, input.continuation, target),
         conversationId = parent?.conversationId ?? crypto.randomUUID(),
         createdAt = Date.now();
       const files = input.files.map((file) => {
@@ -196,7 +228,7 @@ export class McpAttachments {
         if (file.replaces) {
           const source = this.file(principal, file.replaces);
           if (
-            !parent ||
+            !parent?.parentId ||
             source.batch.conversationId !== conversationId ||
             file.purpose !== 'document' ||
             source.data.purpose !== 'document'
@@ -217,7 +249,7 @@ export class McpAttachments {
           } satisfies FileData,
         };
       });
-      if (!parent) {
+      if (!parent && !target) {
         const created = this.create(conversationId);
         if (created && typeof created === 'object' && 'error' in created)
           fail('CONVERSATION_UNAVAILABLE', 'Unable to create an attachment conversation.');
@@ -234,7 +266,7 @@ export class McpAttachments {
         input.uploadId,
         fingerprint,
         conversationId,
-        input.continuation ?? null,
+        target ? target.continuation : (input.continuation ?? null),
         createdAt,
       );
       for (const [ordinal, { id, data }] of files.entries()) {
@@ -277,7 +309,7 @@ export class McpAttachments {
       ref = encodeRef('upload1', [batch.conversationId, batch.uploadId]);
     return this.get(principal, { uploadRef: ref, view: 'uploads' });
   }
-  async put(principal: string, input: AttachmentsPutArguments) {
+  async put(principal: string, input: AttachmentsPutArguments, target?: ChatTarget) {
     const bytes = input.files.map((f) => {
       if (f.text !== undefined) {
         if (!f.mediaType.startsWith('text/'))
@@ -316,7 +348,7 @@ export class McpAttachments {
           : f,
       ),
     };
-    const batch = this.register(principal, prepared, false);
+    const batch = this.register(principal, prepared, false, target);
     const rows = this.storage.sql
       .exec<FileRow>(
         'SELECT * FROM mcp_upload_files WHERE principal=? AND uploadId=? ORDER BY ordinal',
@@ -520,13 +552,22 @@ export class McpAttachments {
     base.nextCursor = base.hasMore ? cursor(nextOffset) : null;
     return base;
   }
-  async resolve(principal: string, input: ChatArguments): Promise<ResolvedAttachments | undefined> {
+  async resolve(
+    principal: string,
+    input: Pick<ChatArguments, 'requestId' | 'continuation' | 'uploadRef' | 'attachments'>,
+    target?: ChatTarget,
+  ): Promise<ResolvedAttachments | undefined> {
     const selections = input.attachments ?? [];
     if (!input.uploadRef && !selections.length) return undefined;
-    const parent = this.parent(principal, input.continuation),
+    const parent = this.parent(principal, input.continuation, target),
       batch = input.uploadRef ? this.batch(principal, input.uploadRef) : null;
-    if (batch && batch.continuation !== (input.continuation ?? null))
+    if (
+      batch &&
+      batch.continuation !== (target ? target.continuation : (input.continuation ?? null))
+    )
       fail('UPLOAD_TARGET_MISMATCH', 'Use the same exact continuation as the upload batch.');
+    if (batch && parent && batch.conversationId !== parent.conversationId)
+      fail('UPLOAD_TARGET_MISMATCH', 'Files do not belong to this exact conversation.');
     const conversationId = parent?.conversationId ?? batch?.conversationId;
     if (!conversationId)
       fail('UPLOAD_TARGET_REQUIRED', 'A first attachment message requires uploadRef.');
@@ -622,6 +663,55 @@ export class McpAttachments {
     this.authorize(principal);
     for (const s of selections) this.file(principal, s.attachmentRef);
     return { conversationId, parentId: parent?.parentId ?? null, images, files, materialBindings };
+  }
+  async putInline(principal: string, input: ChatArguments, target: ChatTarget) {
+    const documents = input.documents;
+    if (!documents?.length) return undefined;
+    const uploadId = derivedUuid(`inline-upload:${input.requestId}`);
+    const files = documents.map((document, index) => ({
+      clientFileId: derivedUuid(`inline-file:${input.requestId}:${index}`),
+      name: document.name,
+      mediaType: document.mediaType,
+      purpose: 'document' as const,
+      ...(document.replaces ? { replaces: document.replaces } : {}),
+      ...(document.versionNote ? { versionNote: document.versionNote } : {}),
+      text: document.text,
+    }));
+    await this.put(
+      principal,
+      {
+        uploadId,
+        ...(target.continuation ? { continuation: target.continuation } : {}),
+        files,
+      },
+      target,
+    );
+    const uploadRef = encodeRef('upload1', [target.conversationId, uploadId]);
+    const rows = this.storage.sql
+      .exec<{ attachmentId: string }>(
+        'SELECT attachmentId FROM mcp_upload_files WHERE principal=? AND uploadId=? ORDER BY ordinal',
+        principal,
+        uploadId,
+      )
+      .toArray();
+    if (rows.length !== documents.length) throw new Error('Inline document batch is incomplete.');
+    const batch = this.batch(principal, uploadRef);
+    if (batch.requestId && batch.requestId !== input.requestId)
+      fail('UPLOAD_ALREADY_USED', 'This upload batch is already bound to another requestId.');
+    this.storage.sql.exec(
+      'UPDATE mcp_uploads SET requestId=? WHERE principal=? AND uploadId=?',
+      input.requestId,
+      principal,
+      uploadId,
+    );
+    return {
+      uploadRef,
+      selections: documents.map((document, index) => ({
+        attachmentRef: encodeRef('attachment1', [target.conversationId, rows[index].attachmentId]),
+        inputMode: 'inline' as const,
+        mode: document.replaces ? ('replace' as const) : ('reuse' as const),
+      })),
+    };
   }
   bind(principal: string, input: ChatArguments) {
     if (!input.uploadRef) return;

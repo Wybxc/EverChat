@@ -1,5 +1,12 @@
 import type { Env } from '../http/env';
-import { decodeRef, encodeRef, fail, McpError, type ConversationReadArguments } from './contracts';
+import {
+  decodeRef,
+  encodeRef,
+  fail,
+  McpError,
+  type ConversationListArguments,
+  type ConversationReadArguments,
+} from './contracts';
 import { markdownRecords, type HistoryPosition, type HistorySnapshot } from './history';
 
 export class McpHistoryService {
@@ -20,28 +27,41 @@ export class McpHistoryService {
       );
     return id;
   }
-  async list(cursor?: string) {
-    let after: { createdAt: number; id: string } | undefined;
-    if (cursor) {
-      const [principal, at, id] = decodeRef('conversations1', cursor, 3);
-      const createdAt = Number(at);
-      if (principal !== this.principal || !Number.isSafeInteger(createdAt) || createdAt < 0)
-        fail('INVALID_CURSOR', 'Invalid conversation cursor.', 'retrieval');
-      after = { createdAt, id };
+  async list(input: ConversationListArguments = { limit: 16 }) {
+    const query = input.query?.trim() ?? '',
+      limit = input.limit ?? 16;
+    let after: { updatedAt: number; id: string } | undefined;
+    if (input.cursor) {
+      const [principal, expectedQuery, at, id] = decodeRef('conversations2', input.cursor, 4);
+      const updatedAt = Number(at);
+      if (
+        principal !== this.principal ||
+        expectedQuery !== query ||
+        !Number.isSafeInteger(updatedAt) ||
+        updatedAt < 0
+      )
+        fail(
+          'INVALID_CURSOR',
+          'Invalid conversation cursor.',
+          'retrieval',
+          false,
+          'Keep the same query when following a conversations_list cursor, or start again without cursor.',
+        );
+      after = { updatedAt, id };
     }
-    const rows = await this.library.mcpConversations(this.principal, after),
-      page = rows.slice(0, 16),
+    const rows = await this.library.mcpConversations(this.principal, { query, limit, after }),
+      page = rows.slice(0, limit),
       last = page.at(-1);
     return {
       conversations: page.map((row) => ({ ...row, ref: encodeRef('conversation1', [row.id]) })),
-      hasMore: rows.length > 16,
+      hasMore: rows.length > limit,
       nextCursor:
-        rows.length > 16 && last
-          ? encodeRef('conversations1', [this.principal, String(last.createdAt), last.id])
+        rows.length > limit && last
+          ? encodeRef('conversations2', [this.principal, query, String(last.updatedAt), last.id])
           : null,
     };
   }
-  async read(input: ConversationReadArguments) {
+  async read(input: ConversationReadArguments, exportMode = false) {
     const id = await this.allowed(input.conversationRef),
       conversation = this.env.CONVERSATIONS.getByName(id);
     if (
@@ -81,7 +101,24 @@ export class McpHistoryService {
           : null,
       };
     }
-    if (!input.headId) fail('INVALID_ARGUMENT', 'Specify headId, discovered using view=branches.');
+    let headId = input.headId;
+    if (!headId) {
+      if (!input.branch)
+        fail(
+          'INVALID_ARGUMENT',
+          'Specify headId or branch: "latest_completed".',
+          'admission',
+          false,
+          'Use view=branches to discover a headId, or pass branch: "latest_completed".',
+        );
+      const resolved = await conversation.mcpResolveHead(input.branch);
+      if (!resolved)
+        fail('CONVERSATION_UNAVAILABLE', 'This conversation was deleted.', 'retrieval');
+      if ('error' in resolved && resolved.error) throw new McpError(resolved.error);
+      if (!('value' in resolved))
+        fail('HEAD_NOT_FOUND', 'This branch head is unavailable.', 'retrieval');
+      headId = resolved.value.headId;
+    }
     const options = {
       includeReasoning: input.includeReasoning,
       includeTools: input.includeTools,
@@ -90,18 +127,26 @@ export class McpHistoryService {
       toRound: input.toRound,
     };
     const signature = JSON.stringify(options);
+    const maxBytes = input.maxOutputChars ?? (exportMode ? 65_536 : 24 * 1024);
+    const budget = {
+      maxBytes,
+      maxRecords: exportMode ? 32 : 8,
+      maxTextChars: exportMode ? Math.min(8192, maxBytes) : 2048,
+    };
     let snapshot: HistorySnapshot | undefined, position: HistoryPosition | undefined;
     if (input.cursor) {
-      const [conversationId, headId, expected, seq, epoch, part] = decodeRef(
+      const [conversationId, cursorHeadId, expected, seq, epoch, part] = decodeRef(
         'history1',
         input.cursor,
         6,
       );
-      if (conversationId !== id || headId !== input.headId || expected !== signature)
+      if (conversationId !== id || cursorHeadId !== headId || expected !== signature)
         fail(
           'INVALID_CURSOR',
           'Use this cursor with the same branch and read options.',
           'retrieval',
+          false,
+          'Start the read again without a cursor using the intended headId or branch.',
         );
       try {
         const value = JSON.parse(part) as HistoryPosition;
@@ -124,8 +169,9 @@ export class McpHistoryService {
         fail('INVALID_CURSOR', 'Invalid branch position.', 'retrieval');
       }
     }
-    const result = await conversation.mcpHistory(id, input.headId, {
+    const result = await conversation.mcpHistory(id, headId, {
       ...options,
+      ...budget,
       snapshot,
       position,
     });
@@ -135,7 +181,7 @@ export class McpHistoryService {
     const page = result.value;
     return {
       ...base,
-      headId: input.headId,
+      headId,
       revision: page.snapshot.seq,
       epoch: page.snapshot.epoch,
       partial: page.partial,
@@ -144,7 +190,7 @@ export class McpHistoryService {
       nextCursor: page.position
         ? encodeRef('history1', [
             id,
-            input.headId,
+            headId,
             signature,
             String(page.snapshot.seq),
             page.snapshot.epoch,
@@ -155,18 +201,19 @@ export class McpHistoryService {
   }
   async export(input: ConversationReadArguments) {
     if (input.view !== 'branch')
-      fail('INVALID_ARGUMENT', 'Markdown export requires a branch head.');
-    const page = await this.read(input);
+      fail('INVALID_ARGUMENT', 'Markdown export requires a branch head or branch selection.');
+    const page = await this.read(input, true);
+    const headId = page.headId!;
     return {
       conversationRef: page.conversationRef,
-      headId: input.headId!,
+      headId,
       revision: page.revision!,
       epoch: page.epoch!,
       partial: page.partial,
       format: 'markdown' as const,
       text:
         (!input.cursor
-          ? `# EverChat discussion\n\n${JSON.stringify({ conversationRef: page.conversationRef, headId: input.headId, revision: page.revision, epoch: page.epoch, partial: page.partial })}\n`
+          ? `# EverChat discussion\n\n${JSON.stringify({ conversationRef: page.conversationRef, headId, revision: page.revision, epoch: page.epoch, partial: page.partial })}\n`
           : '') + markdownRecords(page.records),
       hasMore: page.hasMore,
       nextCursor: page.nextCursor,

@@ -14,6 +14,14 @@ export function discussionSource(
   citation: DiscussionCitation,
   target: boolean,
 ) {
+  const [, sourceMessageId, expectedRevision] = decodeRef('source1', citation.sourceRef, 3);
+  const revision = Number(expectedRevision);
+  if (sourceMessageId !== id || !Number.isSafeInteger(revision) || revision < 0)
+    fail(
+      'INVALID_REFERENCE',
+      'This source reference does not match the requested message.',
+      'retrieval',
+    );
   const row = query<{
     role: string;
     status: string;
@@ -38,9 +46,17 @@ export function discussionSource(
       'DISCUSSION_SOURCE_UNAVAILABLE',
       'Background must be a completed user message; targets must be completed answers. Summaries and reasoning are excluded.',
       'retrieval',
+      false,
+      'Read the conversation records again and cite a completed user message or completed assistant answer.',
     );
-  if (row.revision !== citation.revision)
-    fail('SOURCE_CHANGED', 'Message revision changed; read the source again.', 'retrieval');
+  if (row.revision !== revision)
+    fail(
+      'SOURCE_CHANGED',
+      'Message revision changed; read the source again.',
+      'retrieval',
+      false,
+      'Read the conversation again and use the current sourceRef.',
+    );
   const journal = new ConversationContent(query),
     digest = createHash('sha256');
   let offset = 0,
@@ -49,7 +65,13 @@ export function discussionSource(
   while (true) {
     const page = journal.page(id, 'content', offset);
     if ('error' in page)
-      fail('SOURCE_CHANGED', 'Message source could not be read consistently.', 'retrieval');
+      fail(
+        'SOURCE_CHANGED',
+        'Message source could not be read consistently.',
+        'retrieval',
+        false,
+        'Read the conversation again and re-establish the source reference.',
+      );
     digest.update(page.text);
     length += page.text.length;
     const start = citation.range?.start ?? 0,
@@ -58,27 +80,29 @@ export function discussionSource(
     offset = page.nextOffset;
     if (!page.hasMore) break;
   }
-  if (digest.digest('hex') !== citation.sha256)
-    fail('SOURCE_CHANGED', 'Message content hash differs from the cited version.', 'retrieval');
-  if (
-    citation.range &&
-    (citation.range.end > length ||
+  let quoteHash: string | undefined;
+  if (citation.range) {
+    if (
+      citation.range.end > length ||
       /^[\uDC00-\uDFFF]/.test(text) ||
-      /[\uD800-\uDBFF]$/.test(text) ||
-      hash(text) !== citation.quoteHash)
-  )
-    fail(
-      'QUOTE_MISMATCH',
-      'The UTF-16 range or quote hash does not match the source.',
-      'retrieval',
-    );
+      /[\uD800-\uDBFF]$/.test(text)
+    )
+      fail(
+        'QUOTE_MISMATCH',
+        'The UTF-16 range is outside the source or splits a character.',
+        'retrieval',
+        false,
+        'Check the UTF-16 half-open range against the current source content and retry.',
+      );
+    quoteHash = hash(text);
+  }
   return {
     text,
     role: row.role,
     createdAt: row.createdAt,
     revision: row.revision,
-    sha256: citation.sha256,
-    ...(citation.range ? { range: citation.range, quoteHash: citation.quoteHash } : {}),
+    sha256: digest.digest('hex'),
+    ...(citation.range ? { range: citation.range, quoteHash: quoteHash! } : {}),
   };
 }
 type Source = ReturnType<typeof discussionSource>;
@@ -119,7 +143,7 @@ export class McpDiscussion {
       [true, discussion.targets ?? []],
     ] as const) {
       for (const citation of items) {
-        const [conversationId, messageId] = decodeRef('message1', citation.messageRef, 2);
+        const [conversationId, messageId] = decodeRef('source1', citation.sourceRef, 3);
         if (!this.allowed(conversationId))
           fail(
             'DISCUSSION_ACCESS_DENIED',
@@ -134,7 +158,7 @@ export class McpDiscussion {
           fail('DISCUSSION_ACCESS_DENIED', 'Source permissions changed.', 'authorization');
         add({
           kind: target ? 'review_target' : 'background',
-          messageRef: citation.messageRef,
+          sourceRef: citation.sourceRef,
           ...('claimId' in citation ? { claimId: citation.claimId } : {}),
           ...source,
         });

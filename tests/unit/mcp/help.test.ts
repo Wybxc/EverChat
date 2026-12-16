@@ -31,7 +31,15 @@ for (const mode of ['auto', 'legacy'] as const) {
     try {
       await client.connect(transport);
       const advertised = await client.listTools();
-      const result = await client.callTool({ name: 'everchat_help', arguments: {} });
+      const concise = await client.callTool({ name: 'everchat_help', arguments: {} });
+      assert.equal(concise.isError, undefined);
+      const brief = v.parse(helpResultSchema, concise.structuredContent);
+      assert.match(brief.docsUrl, /docs\/features\/mcp\.md$/);
+      assert.ok(brief.tools.every((tool) => tool.inputSchema === undefined));
+      const result = await client.callTool({
+        name: 'everchat_help',
+        arguments: { includeSchemas: true },
+      });
       assert.equal(result.isError, undefined);
       const help = v.parse(helpResultSchema, result.structuredContent);
       assert.deepEqual(
@@ -51,15 +59,15 @@ for (const mode of ['auto', 'legacy'] as const) {
       }
       const single = await client.callTool({
         name: 'everchat_help',
-        arguments: { tool: 'everchat_chat' },
+        arguments: { tools: ['everchat_chat'] },
       });
       assert.deepEqual(
         v.parse(helpResultSchema, single.structuredContent).tools.map(({ name }) => name),
         ['everchat_chat'],
       );
       for (const arguments_ of [
-        { tool: 'everchat_not_a_tool' },
-        { tool: 'everchat_chat', apiKey: 'not-a-help-argument' },
+        { tools: ['everchat_not_a_tool'] },
+        { tools: ['everchat_chat'], apiKey: 'not-a-help-argument' },
       ]) {
         const invalid = await client.callTool({ name: 'everchat_help', arguments: arguments_ });
         assert.equal(invalid.isError, true);

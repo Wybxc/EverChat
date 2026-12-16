@@ -7,6 +7,58 @@ import type { SqlQuery } from '../generation/metrics';
 import type { GenerationProgress } from '../../shared/streaming/progress';
 import { InputReceipts } from '../generation/input-receipts';
 
+export function mcpAssistantExists(query: SqlQuery, assistantId: string) {
+  return (
+    query(
+      `SELECT 1 FROM messages WHERE id=? AND role='assistant'
+       AND NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=messages.id)`,
+      assistantId,
+    ).toArray().length > 0
+  );
+}
+
+/** Lightweight state used while waiting; never builds receipts, usage or diagnostics. */
+export function readMcpRunState(query: SqlQuery, assistantId: string) {
+  const row = query<{
+    status: Message['status'];
+    interrupted: number | null;
+    hasContent: number;
+  }>(
+    `SELECT messages.status, json_extract(message_generations.payload, '$.interrupted') AS interrupted,
+      (messages.content != '' OR EXISTS (
+        SELECT 1 FROM message_content_chunks WHERE messageId=messages.id AND channel='content' AND payload!='""'
+      )) AS hasContent
+     FROM messages LEFT JOIN message_generations ON message_generations.messageId=messages.id
+     WHERE messages.id=? AND messages.role='assistant'
+       AND NOT EXISTS (SELECT 1 FROM message_deletions WHERE id=messages.id)`,
+    assistantId,
+  ).toArray()[0];
+  return row
+    ? {
+        status: row.status,
+        interrupted: Boolean(row.interrupted),
+        hasContent: Boolean(row.hasContent),
+      }
+    : null;
+}
+
+export function readMcpPageMeta(
+  query: SqlQuery,
+  assistantId: string,
+  channel: 'content' | 'reasoning',
+) {
+  const row = query<{ payload: string }>(
+    'SELECT payload FROM generation_progress WHERE messageId=?',
+    assistantId,
+  ).toArray()[0];
+  const progress = row ? (JSON.parse(row.payload) as GenerationProgress) : null;
+  return {
+    epoch: progress?.[channel].epoch ?? 0,
+    persistedAt: progress?.persistedAt ?? null,
+    revision: progress?.revision ?? null,
+  };
+}
+
 export function readMcpStatus(query: SqlQuery, assistantId: string) {
   const row = query<{
     status: Message['status'];

@@ -23,8 +23,19 @@ import {
   type ChatArguments,
   type McpFailure,
   type McpModel,
+  type ModelsListArguments,
   type ModelsResult,
 } from './contracts';
+import { MAX_INLINE_DOCUMENT_BYTES, MAX_INLINE_DOCUMENTS_BYTES } from './contracts';
+
+export interface ChatTarget {
+  conversationId: string;
+  parentId: string | null;
+  parent?: McpRecord;
+  continuation: string | null;
+  modelId?: string | null;
+  providerId?: string | null;
+}
 
 export interface McpRecord {
   conversationId: string;
@@ -50,7 +61,7 @@ export class McpRequests {
     private readonly exists: (id: string) => boolean,
     private readonly webTools: () => ProviderConfig['webTools'],
   ) {}
-  catalog(): ModelsResult {
+  catalog(input: ModelsListArguments = {}): ModelsResult {
     let allowed: string[] | undefined;
     if (this.env.MCP_ALLOWED_MODELS) {
       try {
@@ -62,49 +73,63 @@ export class McpRequests {
         fail('CONFIGURATION_ERROR', 'Invalid MCP model allowlist.', 'configuration');
       }
     }
+    const query = input.query?.trim().toLowerCase() ?? '';
     const models = chatModels(this.providers.providerSettingsData())
-      .map((model) => ({
-        ref: encodeRef('model1', [model.providerId, model.model]),
-        id: model.model,
-        name: model.name,
-        providerName: model.providerName,
-        reasoning: model.reasoningSupported,
-        reasoningEfforts: model.reasoningEfforts,
-        contextWindow: model.metadata.contextWindow || null,
-        maxOutputTokens: model.metadata.maxOutputTokens || null,
-        imageInput: {
-          supported:
-            model.metadata.sources.imageInput === 'fallback' ? null : model.metadata.imageInput,
-          source: model.metadata.sources.imageInput,
-          canAttempt: canAttemptCapability(model.metadata, 'imageInput'),
-        },
-      }))
-      .filter((model) => !allowed || allowed.includes(model.ref));
+      .map((model) => {
+        const canImage = canAttemptCapability(model.metadata, 'imageInput');
+        const supported =
+          model.metadata.sources.imageInput === 'fallback' ? null : model.metadata.imageInput;
+        return {
+          ref: encodeRef('model1', [model.providerId, model.model]),
+          id: model.model,
+          name: model.name,
+          providerName: model.providerName,
+          reasoning: model.reasoningSupported,
+          reasoningEfforts: model.reasoningEfforts,
+          contextWindow: model.metadata.contextWindow || null,
+          maxOutputTokens: model.metadata.maxOutputTokens || null,
+          imageInput: supported ?? (canImage ? true : null),
+        };
+      })
+      .filter((model) => !allowed || allowed.includes(model.ref))
+      .filter(
+        (model) =>
+          !query ||
+          [model.ref, model.id, model.name, model.providerName].some((value) =>
+            value.toLowerCase().includes(query),
+          ),
+      );
     const defaultModelRef = this.env.MCP_DEFAULT_MODEL;
     return {
       models,
-      attachments: {
-        storage: Boolean(this.env.ATTACHMENTS),
-        directUpload: Boolean(
-          this.env.ATTACHMENTS &&
-          this.env.R2_ACCOUNT_ID &&
-          this.env.R2_BUCKET_NAME &&
-          this.env.R2_ACCESS_KEY_ID &&
-          this.env.R2_SECRET_ACCESS_KEY,
-        ),
-        mediaTypes: [...ATTACHMENT_MEDIA_TYPES],
-        maxFileBytes: MAX_ATTACHMENT_BYTES,
-        inlineRequestBytes: 2 * 1024 * 1024,
-        documentWorkingSetBytes: MAX_DOCUMENT_BYTES,
-        pdfParserVersion: PDF_PARSER_VERSION,
-        documentInput: 'extracted_text',
-        textInputModes: ['auto', 'inline', 'on_demand'],
-        textTools: ['attachment_info', 'attachment_read', 'attachment_search'],
-        textEncoding: 'UTF-8',
-      },
       presets: this.presets().map(({ id, name }) => ({ id, name })),
       ...(defaultModelRef && models.some(({ ref }) => ref === defaultModelRef)
         ? { defaultModelRef }
+        : {}),
+      ...(input.includeDetails
+        ? {
+            attachments: {
+              storage: Boolean(this.env.ATTACHMENTS),
+              directUpload: Boolean(
+                this.env.ATTACHMENTS &&
+                this.env.R2_ACCOUNT_ID &&
+                this.env.R2_BUCKET_NAME &&
+                this.env.R2_ACCESS_KEY_ID &&
+                this.env.R2_SECRET_ACCESS_KEY,
+              ),
+              mediaTypes: [...ATTACHMENT_MEDIA_TYPES],
+              maxFileBytes: MAX_ATTACHMENT_BYTES,
+              inlineRequestBytes: 2 * 1024 * 1024,
+              inlineDocumentMaxBytes: MAX_INLINE_DOCUMENT_BYTES,
+              inlineDocumentsTotalBytes: MAX_INLINE_DOCUMENTS_BYTES,
+              documentWorkingSetBytes: MAX_DOCUMENT_BYTES,
+              pdfParserVersion: PDF_PARSER_VERSION,
+              documentInput: 'extracted_text' as const,
+              textInputModes: ['auto', 'inline', 'on_demand'] as const,
+              textTools: ['attachment_info', 'attachment_read', 'attachment_search'],
+              textEncoding: 'UTF-8' as const,
+            },
+          }
         : {}),
     };
   }
@@ -118,10 +143,24 @@ export class McpRequests {
       .toArray()[0];
     return row ? JSON.parse(row.payload) : undefined;
   }
+  findByAssistant(principal: string, conversationId: string, assistantId: string) {
+    const rows = this.storage.sql
+      .exec<{ payload: string }>(
+        'SELECT payload FROM mcp_requests WHERE principal=? AND conversationId=?',
+        principal,
+        conversationId,
+      )
+      .toArray();
+    for (const row of rows) {
+      const record = JSON.parse(row.payload) as McpRecord;
+      if (record.submission?.assistantId === assistantId) return record;
+    }
+    return undefined;
+  }
   private fingerprint(input: ChatArguments) {
     const original = Object.fromEntries(
       Object.entries(input)
-        .filter(([key]) => key !== 'waitMs')
+        .filter(([key]) => key !== 'waitMs' && key !== 'maxOutputChars')
         .sort(([a], [b]) => a.localeCompare(b)),
     );
     return createHash('sha256').update(JSON.stringify(original)).digest('hex');
@@ -136,7 +175,13 @@ export class McpRequests {
       .toArray()[0];
     if (!previous) return null;
     if (previous.fingerprint !== this.fingerprint(input))
-      fail('IDEMPOTENCY_CONFLICT', 'This requestId was already used with different input.');
+      fail(
+        'IDEMPOTENCY_CONFLICT',
+        'This requestId was already used with different input.',
+        'admission',
+        false,
+        'Retry with the original input, or use a fresh requestId for a new generation.',
+      );
     return JSON.parse(previous.payload) as McpRecord;
   }
   prepare(
@@ -145,6 +190,7 @@ export class McpRequests {
     attachments?: ResolvedAttachments,
     discussionPrompt?: string,
     readSystemPrompts = false,
+    target?: ChatTarget,
   ): McpRecord {
     const fingerprint = this.fingerprint(input);
     return this.storage.transactionSync(() => {
@@ -157,20 +203,31 @@ export class McpRequests {
         .toArray()[0];
       if (previous) {
         if (previous.fingerprint !== fingerprint)
-          fail('IDEMPOTENCY_CONFLICT', 'This requestId was already used with different input.');
+          fail(
+            'IDEMPOTENCY_CONFLICT',
+            'This requestId was already used with different input.',
+            'admission',
+            false,
+            'Retry with the original input, or use a fresh requestId for a new generation.',
+          );
         return JSON.parse(previous.payload) as McpRecord;
       }
       if (input.presetId && input.systemPrompt !== undefined)
         fail('INVALID_ARGUMENT', 'presetId and systemPrompt are mutually exclusive.');
-      if (!input.prompt.trim() && !input.attachments?.length && !input.continueAnswer)
-        fail('INVALID_ARGUMENT', 'Provide a prompt or at least one file.');
+      if (
+        !input.prompt.trim() &&
+        !input.attachments?.length &&
+        !input.documents?.length &&
+        !input.continueAnswer
+      )
+        fail('INVALID_ARGUMENT', 'Provide a prompt, file or document.');
       if (input.discussion && !discussionPrompt)
         fail(
           'DISCUSSION_SOURCE_UNAVAILABLE',
           'Discussion sources must be validated before preparing a generation.',
         );
-      let parent: McpRecord | undefined;
-      if (input.continuation) {
+      let parent: McpRecord | undefined = target?.parent;
+      if (!target && input.continuation) {
         const [conversationId, requestId, assistantId] = decodeRef(
           'continue1',
           input.continuation,
@@ -189,14 +246,37 @@ export class McpRequests {
           );
       }
       const catalog = this.catalog();
-      const ref = input.modelRef ?? parent?.model.ref ?? catalog.defaultModelRef;
+      let ref = input.modelRef ?? parent?.model.ref;
+      if (!ref && target?.modelId) {
+        const matches = catalog.models.filter((item) => {
+          const [providerId, modelId] = decodeRef('model1', item.ref, 2);
+          return (
+            modelId === target.modelId && (!target.providerId || providerId === target.providerId)
+          );
+        });
+        if (matches.length === 1) ref = matches[0].ref;
+      }
+      ref ??= catalog.defaultModelRef;
       const model = catalog.models.find((item) => item.ref === ref);
       if (!model)
-        fail('MODEL_UNAVAILABLE', 'Choose an enabled modelRef from everchat_models_list.');
+        fail(
+          'MODEL_UNAVAILABLE',
+          'Choose an enabled modelRef from everchat_models_list.',
+          'admission',
+          false,
+          'Call everchat_models_list and use an exact models[].ref as modelRef.',
+        );
       const [providerId, modelId] = decodeRef('model1', model.ref, 2);
       const selection: ModelSelection = { providerId, model: modelId };
       const config = this.providers.providerConfig(selection, input.reasoningEffort);
-      if (!config) fail('MODEL_UNAVAILABLE', 'The selected model is unavailable.');
+      if (!config)
+        fail(
+          'MODEL_UNAVAILABLE',
+          'The selected model is unavailable.',
+          'admission',
+          false,
+          'Call everchat_models_list and choose another enabled modelRef.',
+        );
       config.receiptSystemPrompt = readSystemPrompts;
       if (input.reasoningEffort && !model.reasoningEfforts.includes(input.reasoningEffort))
         fail(
@@ -224,15 +304,18 @@ export class McpRequests {
             : [];
       settings.tools = [...tools];
       if (tools.length) config.webTools = this.webTools();
+      const parentId = target ? target.parentId : (parent?.submission?.assistantId ?? null);
       const conversationId =
-        parent?.conversationId ?? attachments?.conversationId ?? crypto.randomUUID();
+        target?.conversationId ??
+        parent?.conversationId ??
+        attachments?.conversationId ??
+        crypto.randomUUID();
       if (
         attachments &&
-        (attachments.conversationId !== conversationId ||
-          attachments.parentId !== (parent?.submission?.assistantId ?? null))
+        (attachments.conversationId !== conversationId || attachments.parentId !== parentId)
       )
         fail('UPLOAD_TARGET_MISMATCH', 'Files do not belong to this exact continuation.');
-      if (!parent && !attachments) {
+      if (!target && !parent && !attachments) {
         const created = this.create(conversationId, input.prompt.trim().slice(0, 80));
         if (created && typeof created === 'object' && 'error' in created)
           fail(
@@ -255,10 +338,10 @@ export class McpRequests {
           input: {
             requestId: input.requestId,
             ...(input.continueAnswer
-              ? { continueOf: parent!.submission!.assistantId }
+              ? { continueOf: parentId! }
               : {
                   content: discussionPrompt ?? input.prompt,
-                  parentId: parent?.submission?.assistantId ?? null,
+                  parentId,
                 }),
             selection,
             settings,

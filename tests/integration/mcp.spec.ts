@@ -1,7 +1,7 @@
 import { expect, test, type APIRequestContext } from '@playwright/test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import type { ProviderSettings } from '../../shared/providers/types';
-import type { HelpResult, ModelsResult, RunResult } from '../../worker/mcp/contracts';
+import type { CancelResult, HelpResult, ModelsResult, RunResult } from '../../worker/mcp/contracts';
 import { openSpaceSettings } from '../support/browser/ui';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -558,7 +558,9 @@ test('MCP modern and legacy clients share the tool contract and all provider pro
         'everchat_run_usage_get',
       ]);
       for (const tool of tools.tools) expect(tool.outputSchema).toBeTruthy();
-      const help = await app.call<HelpResult>(client, 'everchat_help');
+      const help = await app.call<HelpResult>(client, 'everchat_help', {
+        includeSchemas: true,
+      });
       expect(help.tools.map(({ name }) => name).sort()).toEqual(
         tools.tools.map(({ name }) => name).sort(),
       );
@@ -580,20 +582,20 @@ test('MCP modern and legacy clients share the tool contract and all provider pro
         });
         expect(run.status).toBe('completed');
         expect(run.completion).toMatchObject({ state: 'complete', truncated: false });
-        expect(run.progress?.providerRequestedAt).toBeGreaterThan(0);
         expect(run.progress?.phase).toBeNull();
         expect(run.output.text).toContain('正文');
         expect(run.continuation).toBeTruthy();
-        expect(run.context).toMatchObject({
-          state: 'submission_attempted',
-          steps: 1,
-          providerReceipt: 'not_proven',
-        });
+        expect(run.conversationRef).toBeTruthy();
         const receipt = await app.call<import('../../worker/mcp/contracts').ContextResult>(
           client,
           'everchat_run_context_get',
           { runRef: run.runRef },
         );
+        expect(receipt.context).toMatchObject({
+          state: 'submission_attempted',
+          steps: 1,
+          providerReceipt: 'not_proven',
+        });
         expect(receipt.receipt?.requestSha256).toMatch(/^[a-f0-9]{64}$/);
         expect(receipt.receipt?.estimatedInputTokens).toBeGreaterThan(0);
         expect(receipt.receipt?.parameterEvidence).toBe('application_requested');
@@ -612,7 +614,6 @@ test('MCP modern and legacy clients share the tool contract and all provider pro
         expect(inputText.text).toEqual({ state: 'available', text: 'MCP protocol check' });
         expect(run.usage.inputTokens).toBeGreaterThan(0);
         expect(run.usage.finalized).toBe(true);
-        expect(run.usage.dimensions.inputTokens.reportedSteps).toBe(1);
         await expect
           .poll(async () => {
             const usage = await app.call<import('../../worker/mcp/contracts').UsageResult>(
@@ -622,6 +623,8 @@ test('MCP modern and legacy clients share the tool contract and all provider pro
             );
             expect(usage.scope).toBe('answer_model_steps');
             expect(JSON.stringify(usage)).not.toMatch(/integration-test-key|baseUrl|apiKey/);
+            if (usage.attempts[0])
+              expect(usage.attempts[0].usage.dimensions.inputTokens.reportedSteps).toBe(1);
             return usage.observedAttempts;
           })
           .toBe(1);
@@ -1126,18 +1129,12 @@ test('MCP independent proposals and reviews use verified whitelists, visible sna
       });
       records.push(...page.records);
     }
+    const userMeta = records.find((r) => r.kind === 'message' && r.role === 'user')!;
+    if (userMeta.kind !== 'message') throw new Error();
     const citation = (role: string) => {
       const meta = records.find((r) => r.kind === 'message' && r.role === role)!;
       if (meta.kind !== 'message') throw new Error();
-      const text = records
-        .filter((r) => r.kind === 'text' && r.channel === 'content' && r.messageId === meta.id)
-        .map((r) => (r.kind === 'text' ? r.text : ''))
-        .join('');
-      return {
-        messageRef: meta.ref,
-        revision: meta.revision,
-        sha256: createHash('sha256').update(text).digest('hex'),
-      };
+      return { sourceRef: meta.sourceRef };
     };
     const background = citation('user'),
       target = citation('assistant'),
@@ -1161,7 +1158,7 @@ test('MCP independent proposals and reviews use verified whitelists, visible sna
         .join('');
     expect(text).toContain('Background definition ONLY');
     expect(text).toContain('explicit_whitelist');
-    expect(text).not.toContain(target.messageRef);
+    expect(text).not.toContain(target.sourceRef);
     expect(saved.parentId).toBe(null);
     expect((await app.call<RunResult>(client, 'everchat_chat', args)).runRef).toBe(
       independent.runRef,
@@ -1174,7 +1171,14 @@ test('MCP independent proposals and reviews use verified whitelists, visible sna
     const invalid = await app.call<{ error: { code: string } }>(client, 'everchat_chat', {
       ...args,
       requestId: crypto.randomUUID(),
-      discussion: { mode: 'independent', background: [{ ...background, sha256: '0'.repeat(64) }] },
+      discussion: {
+        mode: 'independent',
+        background: [
+          {
+            sourceRef: encodeRef('source1', [original.conversationId, userMeta.id, '0']),
+          },
+        ],
+      },
     });
     expect(invalid.error.code).toBe('SOURCE_CHANGED');
     const review = await app.call<RunResult>(client, 'everchat_chat', {
@@ -1189,7 +1193,6 @@ test('MCP independent proposals and reviews use verified whitelists, visible sna
             ...target,
             claimId: 'C1',
             range: { start: 0, end: Math.min(8, original.output.text.length) },
-            quoteHash: createHash('sha256').update(original.output.text.slice(0, 8)).digest('hex'),
           },
         ],
       },
@@ -1250,10 +1253,11 @@ test('MCP retries, continuation, cancellation and API key isolation are enforced
     expect(continued.status).toBe('completed');
     expect(continued.conversationId).toBe(first.conversationId);
     expect(continued.model.ref).toBe(first.model.ref);
-    const ended = await app.call<RunResult>(one.client, 'everchat_run_cancel', {
+    const ended = await app.call<CancelResult>(one.client, 'everchat_run_cancel', {
       runRef: continued.runRef,
     });
     expect(ended.status).toBe('completed');
+    expect(ended.cancellation).toBe('already_terminal');
     await request.delete(`${path}/${one.id}`, { headers });
     await expect(one.client.listTools()).rejects.toThrow();
     expect((await app.call<ModelsResult>(two.client, 'everchat_models_list')).models).toHaveLength(
@@ -1530,8 +1534,14 @@ test('MCP handles independent parallel runs, busy conversations, active cancella
       waitMs: 0,
     });
     expect(busy).toMatchObject({ status: 'failed', error: { code: 'CONVERSATION_BUSY' } });
-    const cancelled = await app.call<RunResult>(client, 'everchat_run_cancel', {
+    const cancellation = await app.call<CancelResult>(client, 'everchat_run_cancel', {
       runRef: active.runRef,
+    });
+    expect(cancellation.status).toBe('cancelled');
+    expect(cancellation.cancellation).toBe('cancelled');
+    const cancelled = await app.call<RunResult>(client, 'everchat_run_get', {
+      runRef: active.runRef,
+      waitMs: 0,
     });
     expect(cancelled.status).toBe('cancelled');
     expect(cancelled.completion).toMatchObject({ state: 'incomplete', truncated: null });
@@ -1591,6 +1601,7 @@ test('MCP handles independent parallel runs, busy conversations, active cancella
     const detail = await app.call<RunResult>(client, 'everchat_run_get', {
       runRef: long.runRef,
       includeReasoning: true,
+      maxOutputChars: 4096,
       waitMs: 0,
     });
     expect(detail.reasoning?.hasMore).toBe(true);
@@ -1601,6 +1612,7 @@ test('MCP handles independent parallel runs, busy conversations, active cancella
         runRef: long.runRef,
         includeReasoning: true,
         reasoningCursor: cursor,
+        maxOutputChars: 4096,
         waitMs: 0,
       });
       reasoning += next.reasoning!.text;
