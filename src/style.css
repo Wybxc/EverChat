@@ -280,9 +280,6 @@ html[lang='zh-CN'] [data-share-label][lang='en'] {
 [data-slot='checkbox'] {
   border-color: var(--input);
 }
-[data-slot='switch'] {
-  min-width: 2.25rem;
-}
 :is(
   [data-ui-button],
   [data-slot='input'],
