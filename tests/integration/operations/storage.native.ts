@@ -205,9 +205,41 @@ test('native maintenance transport rejects anonymous HTTP, preserves unrelated s
       page: 1,
       statements: [{ sql: 'DELETE FROM usage_attempts WHERE id=?', args: ['incomplete'] }],
     });
-    assert.deepEqual(await (await usageRequest('rows', { table: 'usage_attempts' })).json(), [
-      { id: 'valid', payload: 'preserved' },
-    ]);
+    assert.deepEqual(await (await usageRequest('rows', { table: 'usage_attempts' })).json(), {
+      rows: [{ id: 'valid', payload: 'preserved' }],
+      next: null,
+    });
+    await usageRequest('apply', {
+      job: 'usage-pages',
+      page: 0,
+      statements: Array.from({ length: 70 }, (_, index) => ({
+        sql: 'INSERT INTO usage_attempts VALUES (?,?)',
+        args: [`page-${String(index).padStart(2, '0')}`, `value-${index}`],
+      })),
+    });
+    const paged: { id: string }[] = [];
+    let after: unknown[] | null = null,
+      pageCount = 0;
+    do {
+      const page = (await (
+        await usageRequest('rows', {
+          table: 'usage_attempts',
+          ...(after ? { after } : {}),
+        })
+      ).json()) as { rows: { id: string }[]; next: unknown[] | null };
+      paged.push(...page.rows);
+      after = page.next;
+      pageCount++;
+      assert.ok(pageCount < 10, 'keyset pagination must make progress');
+    } while (after);
+    assert.equal(pageCount, 3);
+    assert.deepEqual(
+      paged.map((row) => row.id),
+      [
+        ...Array.from({ length: 70 }, (_, index) => `page-${String(index).padStart(2, '0')}`),
+        'valid',
+      ],
+    );
     assert.equal((await usageRequest('cleanup')).status, 200);
     // Sharing upgrades are computed locally; the maintenance DO only executes SQL.
     const shares = (await worker.getEnv()) as { SHARES: DurableObjectNamespace };
@@ -262,16 +294,21 @@ test('native maintenance transport rejects anonymous HTTP, preserves unrelated s
       const apply = () => shareRequest('apply', { job: 'share-upgrade', page: 0, statements });
       assert.equal((await apply()).status, 200);
       assert.equal((await apply()).status, 200);
-      assert.deepEqual(await (await shareRequest('rows', { table: 'storage_schema' })).json(), [
-        { id: 1, version: 2 },
-      ]);
+      assert.deepEqual(await (await shareRequest('rows', { table: 'storage_schema' })).json(), {
+        rows: [{ id: 1, version: 2 }],
+        next: null,
+      });
       const rows = (await (await shareRequest('rows', { table: 'share_html' })).json()) as {
-        html: string;
-      }[];
-      assert.match(rows.map((row) => row.html).join(''), /SSR body/);
-      const metadata = (await (await shareRequest('rows', { table: 'shares' })).json()) as object[];
-      assert.equal(metadata.length, 1);
-      assert.ok(!('tokenCipher' in metadata[0]));
+        rows: { html: string }[];
+        next: unknown;
+      };
+      assert.match(rows.rows.map((row) => row.html).join(''), /SSR body/);
+      const metadata = (await (await shareRequest('rows', { table: 'shares' })).json()) as {
+        rows: object[];
+        next: unknown;
+      };
+      assert.equal(metadata.rows.length, 1);
+      assert.ok(!('tokenCipher' in metadata.rows[0]));
       assert.equal((await shareRequest('cleanup')).status, 200);
     } finally {
       shareDb.close();
@@ -327,14 +364,18 @@ test('native maintenance transport rejects anonymous HTTP, preserves unrelated s
       'mcp_upload_files',
       'mcp_attachment_parts',
     ]) {
-      const rows = await (await request('rows', { table, offset: 0 })).json();
+      const page = (await (await request('rows', { table })).json()) as {
+        rows: unknown[];
+        next: unknown;
+      };
       assert.deepEqual(
-        rows,
+        page.rows,
         local
           .prepare(`SELECT * FROM ${table}`)
           .all()
           .map((row) => ({ ...row })),
       );
+      assert.equal(page.next, null);
     }
     for (const name of ['mcp_upload_files_owner', 'mcp_attachment_parts_cleanup']) {
       assert.deepEqual(
@@ -398,10 +439,10 @@ test('native maintenance transport rejects anonymous HTTP, preserves unrelated s
         ),
         [{ text: 'canonical content' }],
       );
-      assert.deepEqual(
-        await (await request('rows', { table: 'search_fts', offset: 0 })).json(),
-        [],
-      );
+      assert.deepEqual(await (await request('rows', { table: 'search_fts' })).json(), {
+        rows: [],
+        next: null,
+      });
       assert.equal((await request('cleanup')).status, 200);
     } finally {
       source.close();
