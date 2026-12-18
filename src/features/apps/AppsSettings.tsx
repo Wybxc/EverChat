@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
 import { NativeSelect } from '@/components/ui/native-select';
 import {
+  MCP_APP_AUTH_MODES,
   MCP_APP_AVAILABILITIES,
   MCP_APP_EXECUTORS,
   MCP_APP_PERMISSIONS,
@@ -19,7 +20,13 @@ import './locales';
 const key = ['remote-mcp-apps'];
 const availabilityKey = { auto: 'auto', explicit: 'explicit', disabled: 'disabled' } as const;
 const permissionKey = { ask: 'ask', 'read-only': 'readOnly', 'allow-all': 'allowAll' } as const;
-const executorKey = { everchat: 'everchat', provider: 'provider' } as const;
+const executorKey = { auto: 'executorAuto', everchat: 'everchat', provider: 'provider' } as const;
+const authModeKey = { none: 'authNone', bearer: 'authBearer', oauth: 'authOAuth' } as const;
+const oauthStatusKey = {
+  disconnected: 'oauthDisconnected',
+  connected: 'oauthConnected',
+  reconnect_required: 'oauthReconnectRequired',
+} as const;
 type EditorState = { id: string } | { id: 'new' };
 
 function AppEditor({
@@ -35,11 +42,12 @@ function AppEditor({
   const [name, setName] = useState(app?.name ?? '');
   const [description, setDescription] = useState(app?.description ?? '');
   const [endpoint, setEndpoint] = useState(app?.endpoint ?? '');
+  const [authMode, setAuthMode] = useState(app?.authMode ?? 'none');
   const [token, setToken] = useState('');
   const [removeToken, setRemoveToken] = useState(false);
   const [availability, setAvailability] = useState(app?.availability ?? 'auto');
   const [permission, setPermission] = useState(app?.permission ?? 'ask');
-  const [executor, setExecutor] = useState(app?.executor ?? 'everchat');
+  const [executor, setExecutor] = useState(app?.executor ?? 'auto');
   const [providerTools, setProviderTools] = useState<string[]>(app?.providerTools ?? []);
   const [consent, setConsent] = useState(
     Boolean(app && app.providerConsentRevision === app.revision),
@@ -71,7 +79,14 @@ function AppEditor({
         name: name.trim(),
         description: description.trim(),
         endpoint: endpoint.trim(),
-        ...(token.trim() ? { token: token.trim() } : removeToken ? { token: null } : {}),
+        authMode,
+        ...(authMode === 'bearer'
+          ? token.trim()
+            ? { token: token.trim() }
+            : removeToken
+              ? { token: null }
+              : {}
+          : {}),
         availability,
         permission,
         executor,
@@ -113,26 +128,52 @@ function AppEditor({
         />
       </label>
       <label className="block space-y-1 text-xs">
-        <span>{t(($) => $.token)}</span>
-        <Input
-          type="password"
-          autoComplete="off"
-          value={token}
-          maxLength={4096}
+        <span>{t(($) => $.authMode)}</span>
+        <NativeSelect
+          className="w-full"
+          value={authMode}
           onChange={(e) => {
-            setToken(e.currentTarget.value);
+            setAuthMode(e.currentTarget.value as typeof authMode);
+            setToken('');
+            setRemoveToken(false);
             setConsent(false);
           }}
-        />
+        >
+          {MCP_APP_AUTH_MODES.map((value) => (
+            <option key={value} value={value}>
+              {t(($) => $[authModeKey[value]])}
+            </option>
+          ))}
+        </NativeSelect>
+        {authMode === 'oauth' && (
+          <span className="block text-muted-foreground">{t(($) => $.authOAuthHint)}</span>
+        )}
       </label>
-      {app?.hasToken && !token && (
-        <label className="flex items-center gap-2 text-xs">
-          <Checkbox
-            checked={removeToken}
-            onCheckedChange={(checked) => setRemoveToken(checked === true)}
-          />
-          {t(($) => $.clearToken)}
-        </label>
+      {authMode === 'bearer' && (
+        <>
+          <label className="block space-y-1 text-xs">
+            <span>{t(($) => $.token)}</span>
+            <Input
+              type="password"
+              autoComplete="off"
+              value={token}
+              maxLength={4096}
+              onChange={(e) => {
+                setToken(e.currentTarget.value);
+                setConsent(false);
+              }}
+            />
+          </label>
+          {app?.hasToken && !token && (
+            <label className="flex items-center gap-2 text-xs">
+              <Checkbox
+                checked={removeToken}
+                onCheckedChange={(checked) => setRemoveToken(checked === true)}
+              />
+              {t(($) => $.clearToken)}
+            </label>
+          )}
+        </>
       )}
       <div className="grid gap-2 sm:grid-cols-2">
         <label className="block space-y-1 text-xs">
@@ -184,6 +225,15 @@ function AppEditor({
             </option>
           ))}
         </NativeSelect>
+        <span className="block text-muted-foreground">
+          {t(($) =>
+            executor === 'auto'
+              ? $.autoHint
+              : executor === 'provider'
+                ? $.providerHint
+                : $.everchatHint,
+          )}
+        </span>
       </label>
       {executor === 'provider' && (
         <div className="space-y-2 rounded border p-2 text-xs">
@@ -252,6 +302,40 @@ export default function AppsSettings() {
   const [editing, setEditing] = useState<EditorState>();
   const [confirmDelete, setConfirmDelete] = useState<string>();
   const [failed, setFailed] = useState<string>();
+  const [oauthBusy, setOauthBusy] = useState<string>();
+  const [oauthNotice, setOauthNotice] = useState<{ appId: string; ok: boolean }>();
+  const popupRef = useRef<Window | null>(null);
+  const pollRef = useRef<number | undefined>(undefined);
+  const stopPolling = () => {
+    if (pollRef.current !== undefined) {
+      window.clearInterval(pollRef.current);
+      pollRef.current = undefined;
+    }
+  };
+  useEffect(() => {
+    const onMessage = (event: MessageEvent<unknown>) => {
+      if (event.origin !== window.location.origin) return;
+      if (!event.data || typeof event.data !== 'object') return;
+      const data = event.data as Record<string, unknown>;
+      if (data.type !== 'everchat-oauth') return;
+      if (popupRef.current && event.source !== popupRef.current) return;
+      stopPolling();
+      popupRef.current = null;
+      setOauthBusy(undefined);
+      setOauthNotice({
+        appId: typeof data.appId === 'string' ? data.appId : '',
+        ok: data.ok === true,
+      });
+      void cache.invalidateQueries({ queryKey: key });
+      void cache.invalidateQueries({ queryKey: ['remote-mcp-catalog'] });
+    };
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      stopPolling();
+      popupRef.current?.close();
+    };
+  }, [cache]);
   const apps = useQuery({
     queryKey: key,
     queryFn: ({ signal }) => api<McpApp[]>('/settings/remote-mcp', 'GET', undefined, signal),
@@ -286,6 +370,53 @@ export default function AppsSettings() {
       setFailed(id);
     }
   };
+  const connectOAuth = async (id: string) => {
+    if (oauthBusy) return;
+    setOauthNotice(undefined);
+    setFailed(undefined);
+    const popup = window.open('about:blank', 'everchat-oauth', 'popup=yes,width=520,height=720');
+    if (!popup) {
+      setOauthNotice({ appId: id, ok: false });
+      return;
+    }
+    popupRef.current = popup;
+    setOauthBusy(id);
+    try {
+      const result = await api<{ authorizationUrl: string }>(
+        `/settings/remote-mcp/${id}/oauth/start`,
+        'POST',
+      );
+      if (!result.authorizationUrl.startsWith('https://'))
+        throw new Error('Invalid authorization URL');
+      if (popup.closed) throw new Error('Popup closed');
+      popup.location.replace(result.authorizationUrl);
+    } catch {
+      popup.close();
+      popupRef.current = null;
+      setOauthBusy(undefined);
+      setOauthNotice({ appId: id, ok: false });
+      return;
+    }
+    stopPolling();
+    pollRef.current = window.setInterval(() => {
+      if (!popup.closed) return;
+      stopPolling();
+      popupRef.current = null;
+      setOauthBusy(undefined);
+      void cache.invalidateQueries({ queryKey: key });
+      void cache.invalidateQueries({ queryKey: ['remote-mcp-catalog'] });
+    }, 500);
+  };
+  const disconnectOAuth = async (id: string) => {
+    try {
+      await api(`/settings/remote-mcp/${id}/oauth`, 'DELETE');
+      setOauthNotice(undefined);
+      await cache.invalidateQueries({ queryKey: key });
+      await cache.invalidateQueries({ queryKey: ['remote-mcp-catalog'] });
+    } catch {
+      setFailed(id);
+    }
+  };
   return (
     <div className="space-y-3">
       <p className="text-sm text-muted-foreground">{t(($) => $.intro)}</p>
@@ -300,6 +431,7 @@ export default function AppsSettings() {
       {apps.data?.map((app) => {
         const editingThis = editing?.id === app.id;
         const grants = Object.keys(app.grantedTools ?? {});
+        const oauthStatus = app.oauth?.status ?? 'disconnected';
         return (
           <section key={app.id} className="space-y-2 rounded-md border p-3">
             {editingThis ? (
@@ -323,6 +455,34 @@ export default function AppsSettings() {
                     >
                       {t(($) => $.edit)}
                     </Button>
+                    {app.authMode === 'oauth' && (
+                      <>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          disabled={Boolean(oauthBusy)}
+                          onClick={() => void connectOAuth(app.id)}
+                        >
+                          {oauthBusy === app.id
+                            ? t(($) => $.oauthConnecting)
+                            : oauthStatus === 'connected'
+                              ? t(($) => $.oauthReconnect)
+                              : t(($) => $.oauthConnect)}
+                        </Button>
+                        {oauthStatus !== 'disconnected' && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={Boolean(oauthBusy)}
+                            onClick={() => void disconnectOAuth(app.id)}
+                          >
+                            {t(($) => $.oauthDisconnect)}
+                          </Button>
+                        )}
+                      </>
+                    )}
                     <Button
                       type="button"
                       size="sm"
@@ -345,6 +505,9 @@ export default function AppsSettings() {
                 </div>
                 <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
                   <span>
+                    {t(($) => $.authMode)}: {t(($) => $[authModeKey[app.authMode]])}
+                  </span>
+                  <span>
                     {t(($) => $.availability)}: {t(($) => $[availabilityKey[app.availability]])}
                   </span>
                   <span>
@@ -354,16 +517,35 @@ export default function AppsSettings() {
                     {t(($) => $.executor)}: {t(($) => $[executorKey[app.executor]])}
                   </span>
                 </div>
+                {app.authMode === 'oauth' && (
+                  <p className="text-xs text-muted-foreground">
+                    OAuth: {t(($) => $[oauthStatusKey[oauthStatus]])}
+                    {app.oauth?.connectedAt &&
+                      ` · ${t(($) => $.oauthConnectedAt, {
+                        time: new Intl.DateTimeFormat(i18n.language, {
+                          dateStyle: 'short',
+                          timeStyle: 'short',
+                        }).format(app.oauth!.connectedAt),
+                      })}`}
+                  </p>
+                )}
+                {oauthNotice?.appId === app.id && !oauthNotice.ok && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {t(($) => $.oauthFailed)}
+                  </p>
+                )}
                 <p className="text-xs text-muted-foreground">
                   {app.executor === 'provider' && app.providerTools?.length
                     ? t(($) => $.toolCount, { count: app.providerTools!.length })
                     : t(($) => $.toolCount, { count: app.toolCount ?? 0 })}
                   {' · '}
-                  {app.discovery.status === 'ready'
-                    ? t(($) => $.ready)
-                    : app.discovery.status === 'failed'
-                      ? t(($) => $.failed)
-                      : t(($) => $.pending)}
+                  {app.authMode === 'oauth' && oauthStatus === 'disconnected'
+                    ? t(($) => $.oauthDisconnected)
+                    : app.discovery.status === 'ready'
+                      ? t(($) => $.ready)
+                      : app.discovery.status === 'failed'
+                        ? t(($) => $.failed)
+                        : t(($) => $.pending)}
                   {app.discovery.refreshedAt > 0 &&
                     ` · ${t(($) => $.lastDiscovered, {
                       time: new Intl.DateTimeFormat(i18n.language, {

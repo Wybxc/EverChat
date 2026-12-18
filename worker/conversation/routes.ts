@@ -290,14 +290,14 @@ export function registerConversationRoutes(app: ApiRouter) {
       { maxBytes: 2048, tooLarge: '确认请求过大。' },
     );
     try {
-      await context.env.CONVERSATIONS.getByName(id).decideRemoteTool(
+      const result = await context.env.CONVERSATIONS.getByName(id).decideRemoteTool(
         id,
         message,
         callId,
         decision.approve,
         decision.remember === true,
       );
-      return json({ ok: true });
+      return json(result);
     } catch {
       throw new HttpError(
         409,

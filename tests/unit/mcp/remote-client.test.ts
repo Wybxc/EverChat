@@ -83,3 +83,54 @@ test('remote MCP never forwards credentials to another URL', async (t) => {
   ])
     assert.equal(remoteMcpEndpoint(url), false);
 });
+
+test('remote MCP refreshes an OAuth access token once after a 401 and retries the call', async (t) => {
+  let token = 'expired-access';
+  let calls = 0;
+  const authorizations: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
+    const authorization = new Headers(init.headers).get('Authorization') ?? '';
+    authorizations.push(authorization);
+    if (init.method !== 'POST') return new Response(null, { status: 405 });
+    const request = JSON.parse(String(init.body));
+    if (request.id === undefined) return new Response(null, { status: 202 });
+    if (request.method === 'initialize')
+      return Response.json({
+        jsonrpc: '2.0',
+        id: request.id,
+        result: {
+          protocolVersion: '2025-11-25',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'Fixture', version: '1' },
+        },
+      });
+    if (request.method === 'tools/list')
+      return Response.json({ jsonrpc: '2.0', id: request.id, result: { tools: [] } });
+    if (request.method === 'tools/call') {
+      calls++;
+      if (authorization !== 'Bearer fresh-access') return new Response(null, { status: 401 });
+      return Response.json({
+        jsonrpc: '2.0',
+        id: request.id,
+        result: { content: [{ type: 'text', text: 'Value fresh-access' }] },
+      });
+    }
+    throw new Error(`Unexpected ${request.method}`);
+  });
+  const result = await callRemoteMcpTool(
+    {
+      ...connection,
+      token: token,
+      refreshToken: async () => {
+        token = 'fresh-access';
+        return token;
+      },
+    },
+    'read_note',
+    { id: 'fixture' },
+  );
+  assert.deepEqual(result, { output: 'Value [隐藏]', isError: false });
+  assert.equal(calls, 2);
+  assert.ok(authorizations.includes('Bearer expired-access'));
+  assert.ok(authorizations.includes('Bearer fresh-access'));
+});

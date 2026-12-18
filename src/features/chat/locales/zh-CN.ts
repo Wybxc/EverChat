@@ -132,6 +132,7 @@ export default {
   mcpAllowAll: '全部允许',
   mcpUnavailable: '尚未就绪',
   mcpAlwaysAllowTool: '始终允许此工具',
+  mcpRememberFailed: '本次调用已批准，但未能保存长期授权。可再次批准以重试保存。',
   mcpApprovalApp: '应用',
   mcpApprovalTool: '工具',
   providerToolHint: '模型可以在回答时调用已启用的工具，供应商可能单独计费。',

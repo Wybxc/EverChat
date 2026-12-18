@@ -139,6 +139,8 @@ export default {
   mcpAllowAll: 'Allow all',
   mcpUnavailable: 'Not ready',
   mcpAlwaysAllowTool: 'Always allow this tool',
+  mcpRememberFailed:
+    'This call was approved once, but the always-allow grant could not be saved. Approve again to retry remembering it.',
   mcpApprovalApp: 'App',
   mcpApprovalTool: 'Tool',
   providerToolHint: 'The selected model may use these tools during a reply. Provider rates apply.',

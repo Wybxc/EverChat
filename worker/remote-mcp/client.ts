@@ -1,4 +1,8 @@
-import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import {
+  Client,
+  StreamableHTTPClientTransport,
+  type AuthProvider,
+} from '@modelcontextprotocol/client';
 import * as v from 'valibot';
 import {
   remoteMcpEndpoint,
@@ -6,20 +10,24 @@ import {
   type RemoteMcpTool,
 } from '../../shared/tools/remote-mcp';
 
-export type RemoteEndpoint = { endpoint: string; token?: string };
+export type RemoteEndpoint = {
+  endpoint: string;
+  token?: string;
+  /** Called once after a 401 to rotate an OAuth access token, then retry once. */
+  refreshToken?: () => Promise<string>;
+};
 const MAX_RESPONSE_BYTES = 192 * 1024;
 const MAX_REQUESTS = 16;
 
-function redact(value: string, token?: string) {
-  return (token ? value.replaceAll(token, '[隐藏]') : value).replace(
-    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g,
-    '',
-  );
+function redact(value: string, tokens: readonly string[]) {
+  return tokens
+    .reduce((text, token) => (token ? text.replaceAll(token, '[隐藏]') : text), value)
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
 }
 
 async function withSession<T>(
   config: RemoteEndpoint,
-  perform: (client: Client, signal: AbortSignal) => Promise<T>,
+  perform: (client: Client, signal: AbortSignal, tokens: () => string[]) => Promise<T>,
   parentSignal?: AbortSignal,
 ) {
   if (!remoteMcpEndpoint(config.endpoint)) throw new Error('远程 MCP 服务地址无效。');
@@ -27,9 +35,24 @@ async function withSession<T>(
   const limit = AbortSignal.timeout(15_000);
   const signal = parentSignal ? AbortSignal.any([parentSignal, limit]) : limit;
   let requests = 0,
-    called = false;
+    called = false,
+    lastToolStatus = 0,
+    toolRetries = 0;
+  let token = config.token;
+  const issued = new Set(token ? [token] : []);
+  const authProvider: AuthProvider | undefined = config.refreshToken
+    ? {
+        token: async () => token,
+        onUnauthorized: async () => {
+          if (!config.refreshToken) return;
+          token = await config.refreshToken();
+          if (token) issued.add(token);
+        },
+      }
+    : undefined;
   const transport = new StreamableHTTPClientTransport(url, {
     requestInit: { redirect: 'manual' },
+    ...(authProvider ? { authProvider } : {}),
     onInsufficientScope: 'throw',
     reconnectionOptions: {
       maxRetries: 0,
@@ -42,17 +65,21 @@ async function withSession<T>(
       if (target.href !== url.href || ++requests > MAX_REQUESTS)
         throw new Error('远程 MCP 请求超过连接范围。');
       if (typeof init?.body === 'string' && JSON.parse(init.body).method === 'tools/call') {
-        if (called) throw new Error('同一工具调用已提交，不能重发。');
+        const authRetry = called && lastToolStatus === 401 && toolRetries === 0;
+        if (called && !authRetry) throw new Error('同一工具调用已提交，不能重发。');
+        if (authRetry) toolRetries++;
         called = true;
       }
       const headers = new Headers(init?.headers);
-      if (config.token) headers.set('Authorization', `Bearer ${config.token}`);
+      if (config.token && !authProvider) headers.set('Authorization', `Bearer ${config.token}`);
       const response = await fetch(target, {
         ...init,
         headers,
         redirect: 'manual',
         signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
       });
+      if (typeof init?.body === 'string' && JSON.parse(init.body).method === 'tools/call')
+        lastToolStatus = response.status;
       if (!response.body) return response;
       let bytes = 0;
       return new Response(
@@ -74,7 +101,7 @@ async function withSession<T>(
   const client = new Client({ name: 'EverChat', version: '1.0.0' });
   try {
     await client.connect(transport, { signal });
-    return await perform(client, signal);
+    return await perform(client, signal, () => [...issued]);
   } finally {
     if (transport.sessionId && !signal.aborted) await transport.terminateSession().catch(() => {});
     await client.close().catch(() => {});
@@ -82,28 +109,30 @@ async function withSession<T>(
 }
 
 export async function listRemoteMcpTools(config: RemoteEndpoint): Promise<RemoteMcpTool[]> {
-  return withSession(config, async (client, signal) => {
+  return withSession(config, async (client, signal, currentTokens) => {
     const tools = new Map<string, RemoteMcpTool>(),
       cursors = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < 8; page++) {
       const result = await client.listTools(cursor ? { cursor } : {}, { signal });
       for (const item of result.tools) {
-        const safeInput =
-          config.token && JSON.stringify(item.inputSchema).includes(config.token)
-            ? { type: 'object' }
-            : item.inputSchema;
+        if (currentTokens().some((secret) => item.name.includes(secret))) continue;
+        const safeInput = currentTokens().some((secret) =>
+          JSON.stringify(item.inputSchema).includes(secret),
+        )
+          ? { type: 'object' }
+          : item.inputSchema;
         const parsed = v.safeParse(remoteMcpToolSchema, {
           name: item.name,
-          title: redact(item.title ?? item.annotations?.title ?? item.name, config.token)
+          title: redact(item.title ?? item.annotations?.title ?? item.name, currentTokens())
             .trim()
             .slice(0, 180),
-          description: redact(item.description ?? '', config.token).slice(0, 500),
+          description: redact(item.description ?? '', currentTokens()).slice(0, 500),
           readOnly:
             item.annotations?.readOnlyHint === true && item.annotations?.destructiveHint !== true,
           inputSchema: JSON.stringify(safeInput),
         });
-        if (!parsed.success || (config.token && item.name.includes(config.token))) continue;
+        if (!parsed.success) continue;
         if (tools.has(parsed.output.name) || tools.size >= 100)
           throw new Error('远程 MCP 工具目录重复或过大。');
         tools.set(parsed.output.name, parsed.output);
@@ -126,12 +155,12 @@ export function callRemoteMcpTool(
 ) {
   return withSession(
     config,
-    async (client, signal) => {
+    async (client, signal, currentTokens) => {
       const result = await client.callTool({ name, arguments: args }, { signal });
       const text = result.content.flatMap((part) => (part.type === 'text' ? [part.text] : []));
       const output = redact(
         text.join('\n') || JSON.stringify(result.structuredContent ?? {}),
-        config.token,
+        currentTokens(),
       )
         .trim()
         .slice(0, 8192);

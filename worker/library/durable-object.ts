@@ -338,8 +338,9 @@ export class Library extends DurableObject<Env> {
   protected sendNotificationPush(device: NotificationDevice, completion: AnswerCompletion) {
     return sendWebPush(this.env, device, completion);
   }
+  private remoteMcpStore?: RemoteMcpStore;
   private remoteMcp() {
-    return new RemoteMcpStore(this.ctx.storage);
+    return (this.remoteMcpStore ??= new RemoteMcpStore(this.ctx.storage));
   }
   listRemoteMcp() {
     return this.remoteMcp().list();
@@ -363,8 +364,12 @@ export class Library extends DurableObject<Env> {
   resolveRemoteMcp(selections: RemoteMcpSelection[]) {
     return this.remoteMcp().resolve(selections);
   }
-  resolveMcpApps(policy: ConversationMcpPolicy, mentioned: readonly string[] = []) {
-    return this.remoteMcp().resolveApps(policy, mentioned);
+  resolveMcpApps(
+    policy: ConversationMcpPolicy,
+    mentioned: readonly string[] = [],
+    options: Parameters<RemoteMcpStore['resolveApps']>[2] = {},
+  ) {
+    return this.remoteMcp().resolveApps(policy, mentioned, options);
   }
   discoverMcpTools(snapshots: readonly ResolvedMcpApp[], input: McpDiscoverInput) {
     return this.remoteMcp().discoverTools(snapshots, input);
@@ -387,6 +392,35 @@ export class Library extends DurableObject<Env> {
     call: Pick<RemoteMcpCall, 'connection' | 'tool'>,
   ) {
     return this.remoteMcp().credential(connection, call);
+  }
+  refreshRemoteMcpCredential(
+    connection: ResolvedRemoteMcp,
+    call: Pick<RemoteMcpCall, 'connection' | 'tool'>,
+  ) {
+    return this.remoteMcp().refreshCredential(connection, call);
+  }
+  refreshMcpCallCredential(
+    snapshot: ResolvedMcpApp,
+    call: { app: string; tool: string; arguments: Record<string, unknown> },
+  ) {
+    return this.remoteMcp().refreshMcpCallCredential(snapshot, call);
+  }
+  beginRemoteMcpOAuth(id: string, input: { owner: string; redirectUri: string }) {
+    return this.remoteMcp().beginOAuth(id, input);
+  }
+  async completeRemoteMcpOAuth(input: Parameters<RemoteMcpStore['completeOAuth']>[0]) {
+    const result = await this.remoteMcp().completeOAuth(input);
+    if (result.ok) {
+      try {
+        await this.remoteMcp().discover(result.appId);
+      } catch {
+        /* tokens are already stored; discovery can be retried from Apps settings */
+      }
+    }
+    return result;
+  }
+  disconnectRemoteMcpOAuth(id: string) {
+    return this.remoteMcp().disconnectOAuth(id);
   }
   async probeProviderModel(id: string, model: string, capability: ProbeCapability) {
     const profile = await this.providerForModelList(id, model);

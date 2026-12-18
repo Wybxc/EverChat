@@ -521,7 +521,7 @@ export class ProviderToolCollector {
             part.toolName === REMOTE_MCP_TOOL
               ? '远程 MCP 连接、工具或参数超出本轮授权范围。'
               : part.toolName === MCP_DISCOVER_TOOL
-                ? 'mcp_discover 仅允许可选的 app 和 query 字符串。'
+                ? 'mcp_discover 仅允许 {app?, query?, cursor?} 搜索或 {app, tool} 精确读取工具定义。'
                 : part.toolName === MCP_CALL_TOOL
                   ? 'mcp_call 参数无效：请使用已发现的应用、工具和符合 inputSchema 的参数。'
                   : known
