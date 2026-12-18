@@ -95,6 +95,7 @@ test('MCP app effective availability respects global disabled, explicit mentions
     description: '',
     endpoint: 'https://example.org/mcp',
     hasToken: true,
+    authMode: 'bearer',
     availability,
     permission: 'ask',
     executor: 'everchat',
@@ -164,9 +165,10 @@ test('MCP app permission policy and provider hosted constraints are explicit', (
 
 test('MCP discover search is keyword-only and bounded by result count and output bytes', () => {
   const appId = crypto.randomUUID(),
-    catalogRevision = 'b'.repeat(64);
+    dummy = 'b'.repeat(64);
+  void dummy;
   const result = searchMcpTools(
-    [{ appId, name: 'Notes', description: 'Read and write notes', catalogRevision, tools }],
+    [{ appId, name: 'Notes', description: 'Read and write notes', tools }],
     { app: 'Notes', query: 'update' },
   );
   assert.equal(result.truncated, false);
@@ -174,7 +176,12 @@ test('MCP discover search is keyword-only and bounded by result count and output
     result.apps[0].tools.map(({ name }) => name),
     ['write_note'],
   );
-  assert.deepEqual(result.apps[0].tools[0].inputSchema, {
+  assert.equal('inputSchema' in result.apps[0].tools[0], false);
+  const exact = searchMcpTools(
+    [{ appId, name: 'Notes', description: 'Read and write notes', tools }],
+    { app: appId, tool: 'write_note' },
+  );
+  assert.deepEqual(exact.tool?.inputSchema, {
     type: 'object',
     properties: { id: { type: 'string' }, text: { type: 'string' } },
   });
@@ -185,10 +192,7 @@ test('MCP discover search is keyword-only and bounded by result count and output
     readOnly: index % 2 === 0,
     inputSchema: JSON.stringify({ type: 'object', description: 'y'.repeat(2000) }),
   }));
-  const bounded = searchMcpTools(
-    [{ appId, name: 'Many', description: '', catalogRevision, tools: many }],
-    {},
-  );
+  const bounded = searchMcpTools([{ appId, name: 'Many', description: '', tools: many }], {});
   assert.ok(bounded.apps.reduce((sum, app) => sum + app.tools.length, 0) <= 8);
   assert.equal(bounded.truncated, true);
   assert.ok(new TextEncoder().encode(JSON.stringify(bounded)).length <= 16 * 1024);
@@ -227,12 +231,13 @@ test('RemoteMcpStore resolves effective apps, snapshots and provider-hosted subs
   });
   void disabled;
   void unconsented;
-  const base = await store.resolveApps(policy());
+  const base = (await store.resolveApps(policy())).available;
   assert.deepEqual(
     base.map(({ name }) => name),
     ['Auto'],
   );
-  const mentioned = await store.resolveApps(policy(), [explicit.record.id, provider.record.id]);
+  const mentioned = (await store.resolveApps(policy(), [explicit.record.id, provider.record.id]))
+    .available;
   assert.deepEqual(mentioned.map(({ name }) => name).sort(), ['Auto', 'Explicit', 'Hosted']);
   const hosted = mentioned.find(({ name }) => name === 'Hosted')!;
   assert.equal(hosted.executor, 'provider');
@@ -240,16 +245,16 @@ test('RemoteMcpStore resolves effective apps, snapshots and provider-hosted subs
     hosted.providerTools?.map(({ name }) => name),
     ['write_note'],
   );
-  const overridden = await store.resolveApps(
-    policy({ appOverrides: { [explicit.record.id]: 'enabled' } }),
-  );
+  const overridden = (
+    await store.resolveApps(policy({ appOverrides: { [explicit.record.id]: 'enabled' } }))
+  ).available;
   assert.ok(overridden.some(({ name }) => name === 'Explicit'));
   const legacy = await store.resolveApps(
     policy({
       legacySelections: [{ id: auto.record.id, revision: auto.revision, tools: ['read_note'] }],
     }),
   );
-  assert.deepEqual(legacy, []);
+  assert.deepEqual(legacy, { available: [], unavailable: [] });
 });
 
 test('RemoteMcpStore enforces permission, runtime approval, grants and schema/policy changes', async () => {
@@ -260,8 +265,9 @@ test('RemoteMcpStore enforces permission, runtime approval, grants and schema/po
     availability: 'auto',
     permission: 'ask',
   });
-  const [snapshot] = await store.resolveApps(policy());
-  assert.ok(snapshot.catalogRevision);
+  const [snapshot] = (await store.resolveApps(policy())).available;
+  // EverChat execution resolves lazily: no catalog network access or full pin at submit.
+  assert.equal(snapshot.catalogRevision, undefined);
   assert.equal(snapshot.toolCount, 2);
   const readCall = { app: app.record.id, tool: 'read_note', arguments: { id: '1' } };
   const first = await store.prepareMcpCall(snapshot, readCall);
@@ -291,7 +297,7 @@ test('RemoteMcpStore enforces permission, runtime approval, grants and schema/po
   });
   assert.equal(updated.grantedTools, undefined);
   await assert.rejects(() => store.prepareMcpCall(snapshot, readCall), /已变化/);
-  const [next] = await store.resolveApps(policy());
+  const [next] = (await store.resolveApps(policy())).available;
   assert.equal(next.permission, 'read-only');
   assert.equal((await store.prepareMcpCall(next, readCall)).status, 'approved');
   const writeResult = await store.prepareMcpCall(next, {
@@ -315,7 +321,9 @@ test('RemoteMcpStore enforces permission, runtime approval, grants and schema/po
       }),
     /已变化/,
   );
-  // Catalog definition change invalidates the pinned snapshot and existing grants.
+  // An unrelated catalog edit does not invalidate approval of a specific tool.
+  const writeCall = { app: app.record.id, tool: 'write_note', arguments: { id: '1', text: 'x' } };
+  const writeApproval = writeResult.approval;
   const cached = data.get(`remote-mcp-catalog-v1:${app.record.id}`) as {
     revision: string;
     savedAt: number;
@@ -325,10 +333,22 @@ test('RemoteMcpStore enforces permission, runtime approval, grants and schema/po
     ...cached,
     savedAt: Date.now(),
     tools: tools.map((tool) =>
-      tool.name === 'read_note' ? { ...tool, description: 'Changed definition' } : tool,
+      tool.name === 'read_note' ? { ...tool, description: 'Unrelated definition change' } : tool,
     ),
   });
-  await assert.rejects(() => store.discoverTools([next], { app: app.record.id }), /已变化/);
+  assert.equal((await store.prepareMcpCall(next, writeCall, writeApproval)).status, 'approved');
+  assert.equal((await store.discoverTools([next], { app: app.record.id })).apps[0].tools.length, 2);
+  // Changing the approved tool itself invalidates that approval and its schema query updates.
+  data.set(`remote-mcp-catalog-v1:${app.record.id}`, {
+    ...cached,
+    savedAt: Date.now(),
+    tools: tools.map((tool) =>
+      tool.name === 'write_note' ? { ...tool, description: 'Changed definition' } : tool,
+    ),
+  });
+  await assert.rejects(() => store.prepareMcpCall(next, writeCall, writeApproval), /已变化/);
+  const refreshed = await store.discoverTools([next], { app: app.record.id, tool: 'write_note' });
+  assert.match(refreshed.tool?.description ?? '', /Changed definition/);
   void storage;
 });
 
@@ -340,7 +360,7 @@ test('RemoteMcpStore save requires provider consent and invalidates grants on po
     availability: 'auto',
     permission: 'ask',
   });
-  const [snapshot] = await store.resolveApps(policy());
+  const [snapshot] = (await store.resolveApps(policy())).available;
   const call = { app: app.record.id, tool: 'read_note', arguments: {} };
   const prep = await store.prepareMcpCall(snapshot, call);
   if (prep.status !== 'approval_required') throw new Error();
@@ -486,4 +506,197 @@ test('message app refs persist as structured user-message metadata', async () =>
   } finally {
     db.close();
   }
+});
+
+test('MCP discovery ranks candidates globally, paginates, and keeps schemas out of summaries', () => {
+  const make = (prefix: string, count: number, description: string, schema = '{}') =>
+    Array.from({ length: count }, (_, index) => ({
+      name: `${prefix}_${index}`,
+      title: `${prefix} ${index}`,
+      description,
+      readOnly: true,
+      inputSchema: schema,
+    }));
+  const first = {
+    appId: crypto.randomUUID(),
+    name: 'GitHub',
+    description: 'Code hosting',
+    tools: make('github', 10, 'alpha'),
+  };
+  const second = {
+    appId: crypto.randomUUID(),
+    name: 'Notion',
+    description: 'Knowledge base',
+    tools: [
+      ...make('notion', 3, 'alpha beta gamma'),
+      {
+        ...make(
+          'huge',
+          1,
+          'alpha beta gamma',
+          `{"type":"object","description":"${'x'.repeat(50000)}"}`,
+        )[0],
+        name: 'huge_schema',
+      },
+    ],
+  };
+  const page = searchMcpTools([first, second], { query: 'alpha beta gamma' });
+  assert.equal(page.truncated, true);
+  assert.ok(page.nextCursor);
+  assert.equal(page.apps[0].name, 'Notion');
+  assert.equal(page.apps[0].tools.filter(({ name }) => name.startsWith('notion_')).length, 3);
+  assert.ok(page.apps[0].tools.some(({ name }) => name === 'huge_schema'));
+  const firstPageNames = page.apps.flatMap(({ tools }) => tools.map(({ name }) => name));
+  assert.equal(firstPageNames.length, 8);
+  assert.ok(
+    firstPageNames.every((name) => !name.includes('github_') || Number(name.split('_')[1]) < 5),
+  );
+  assert.ok(new TextEncoder().encode(JSON.stringify(page)).length <= 16 * 1024);
+
+  const names: string[] = [];
+  let cursor: string | undefined;
+  let pages = 0;
+  do {
+    const current = searchMcpTools([first, second], {
+      query: 'alpha beta gamma',
+      ...(cursor ? { cursor } : {}),
+    });
+    names.push(...current.apps.flatMap(({ tools }) => tools.map(({ name }) => name)));
+    cursor = current.nextCursor;
+    pages++;
+  } while (cursor && pages < 10);
+  assert.equal(pages, 2);
+  assert.equal(names.length, 14);
+  assert.equal(new Set(names).size, 14);
+  assert.throws(
+    () => searchMcpTools([first, second], { query: 'alpha beta gamma', cursor: 'AAAA' }),
+    /游标/,
+  );
+
+  const exact = searchMcpTools([first, second], { app: 'Notion', tool: 'huge_schema' });
+  assert.equal(exact.apps.length, 0);
+  assert.equal(exact.truncated, false);
+  assert.ok((exact.tool?.inputSchema as { description?: string })?.description?.length === 50000);
+});
+
+test('selection is pure and resolution reports why an explicitly selected app is unavailable', async () => {
+  const { data, store } = fixture();
+  const implicit = seedApp(data, {
+    id: crypto.randomUUID(),
+    name: 'Implicit',
+    availability: 'auto',
+  });
+  const explicit = seedApp(data, {
+    id: crypto.randomUUID(),
+    name: 'Explicit',
+    availability: 'explicit',
+  });
+  const disabled = seedApp(data, {
+    id: crypto.randomUUID(),
+    name: 'Disabled',
+    availability: 'disabled',
+  });
+  // Expire every cache: EverChat resolution still must not fetch any remote catalog.
+  for (const app of [implicit, explicit, disabled]) {
+    const key = `remote-mcp-catalog-v1:${app.record.id}`;
+    data.set(key, { ...(data.get(key) as object), savedAt: 0 });
+  }
+  const original = globalThis.fetch;
+  const unexpected = async () => {
+    throw new Error('resolution must stay network-free for EverChat apps');
+  };
+  globalThis.fetch = unexpected as typeof fetch;
+  try {
+    const normal = await store.resolveApps(policy());
+    assert.deepEqual(
+      normal.available.map(({ name }) => name),
+      ['Implicit'],
+    );
+    assert.deepEqual(normal.available[0].selectionReasons, ['automatic']);
+    assert.equal(normal.available[0].catalogRevision, undefined);
+    const enabled = await store.resolveApps(
+      policy({ appOverrides: { [explicit.record.id]: 'enabled' } }),
+    );
+    assert.deepEqual(enabled.available.map(({ name }) => name).sort(), ['Explicit', 'Implicit']);
+    assert.deepEqual(enabled.available.find(({ name }) => name === 'Explicit')?.selectionReasons, [
+      'conversation-override',
+    ]);
+    const unknown = crypto.randomUUID();
+    const missing = await store.resolveApps(policy(), [disabled.record.id, unknown]);
+    assert.equal(
+      missing.unavailable.find(({ id }) => id === disabled.record.id)?.reason,
+      'disabled',
+    );
+    assert.equal(missing.unavailable.find(({ id }) => id === unknown)?.reason, 'not_found');
+    assert.deepEqual(missing.unavailable.find(({ id }) => id === unknown)?.reasons, [
+      'message-mention',
+    ]);
+    const mentioned = await store.resolveApps(policy(), [explicit.record.id]);
+    assert.deepEqual(
+      mentioned.available.find(({ id }) => id === explicit.record.id)?.selectionReasons,
+      ['message-mention'],
+    );
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('automatic executor chooses Provider Hosted only for conservative eligible apps', async () => {
+  const { data, store } = fixture();
+  const auto = seedApp(data, {
+    id: crypto.randomUUID(),
+    name: 'Public',
+    availability: 'auto',
+    permission: 'allow-all',
+    executor: 'auto',
+  });
+  const record = data.get('remote-mcp-connections-v1') as Array<Record<string, unknown>>;
+  const saved = record.find((item) => item.id === auto.record.id)!;
+  saved.authMode = 'none';
+  delete saved.token;
+  saved.executor = 'auto';
+  const resolve = async (vendor?: 'openai' | 'anthropic') =>
+    (await store.resolveApps(policy(), [], vendor ? { vendor } : {})).available[0];
+  const hosted = await resolve('openai');
+  assert.equal(hosted.executor, 'provider');
+  assert.equal(hosted.configuredExecutor, 'auto');
+  assert.equal(hosted.autoVendor, 'openai');
+  assert.equal(hosted.providerTools?.length, 2);
+  assert.equal((await resolve('anthropic')).executor, 'provider');
+  assert.equal((await resolve()).executor, 'everchat');
+
+  const connection = {
+    id: hosted.id,
+    revision: hosted.revision,
+    name: hosted.name,
+    endpoint: hosted.endpoint,
+    tools: hosted.providerTools!,
+    executor: 'provider' as const,
+    permission: hosted.permission,
+  };
+  const credential = await store.credential(connection, {
+    connection: hosted.id,
+    tool: 'read_note',
+  });
+  assert.equal(credential.token, undefined);
+
+  // A credential requires delegation consent, so automatic never selects Provider Hosted.
+  saved.token = 'secret';
+  saved.authMode = 'bearer';
+  assert.equal((await resolve('openai')).executor, 'everchat');
+  delete saved.token;
+  saved.authMode = 'none';
+  saved.permission = 'ask';
+  assert.equal((await resolve('openai')).executor, 'everchat');
+  saved.permission = 'read-only';
+  assert.equal((await resolve('openai')).executor, 'everchat');
+
+  // Defaults for newly saved apps prefer automatic, while existing legacy records remain explicit.
+  const fresh = await store.save(crypto.randomUUID(), {
+    name: 'Fresh',
+    endpoint: 'https://fresh.example.org/mcp',
+    authMode: 'none',
+  });
+  assert.equal(fresh.executor, 'auto');
+  assert.equal(fresh.authMode, 'none');
 });

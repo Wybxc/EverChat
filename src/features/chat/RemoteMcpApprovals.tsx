@@ -14,6 +14,7 @@ function Approval({ call, path }: { call: Call; path: string }) {
   const { t } = useTranslation('chat', { useSuspense: false });
   const [status, setStatus] = useState<'pending' | 'saving' | 'saved' | 'failed'>('pending');
   const [remember, setRemember] = useState(false);
+  const [rememberFailed, setRememberFailed] = useState(false);
   const approval = call.approval;
   if (!approval) return null;
   const mcpApp = call.name === MCP_CALL_TOOL ? call.approval : undefined;
@@ -26,10 +27,11 @@ function Approval({ call, path }: { call: Call; path: string }) {
   const decide = async (approve: boolean) => {
     setStatus('saving');
     try {
-      await api(path, 'POST', {
+      const result = await api<{ ok: boolean; remembered?: boolean }>(path, 'POST', {
         callId: call.id,
         decision: { approve, ...(approve && remember ? { remember: true } : {}) },
       });
+      setRememberFailed(result.remembered === false);
       setStatus('saved');
     } catch {
       setStatus('failed');
@@ -81,6 +83,11 @@ function Approval({ call, path }: { call: Call; path: string }) {
       {status === 'failed' && (
         <p role="alert" className="text-xs text-destructive">
           {t(($) => $.remoteMcpDecisionFailed)}
+        </p>
+      )}
+      {rememberFailed && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {t(($) => $.mcpRememberFailed)}
         </p>
       )}
     </section>

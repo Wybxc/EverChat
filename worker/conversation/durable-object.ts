@@ -52,6 +52,7 @@ import type {
 import type { ErrorIssue } from '../../shared/errors/descriptor';
 import { AppError, issueOf, problem } from '../../shared/errors/descriptor';
 import type { ChatInput, ProviderConfig } from '../../shared/providers/types';
+import { canAttemptCapability } from '../../shared/models/metadata';
 import {
   canCombineServerAndLocalTools,
   mergeServerToolActivity,
@@ -1226,16 +1227,63 @@ export class Conversation extends DurableObject<Env> {
           )
             throw new AppError(problem('TOOL_INVALID'), '当前供应商不能托管所选的远程 MCP 工具。');
         } else if (settings.mcp.enabled) {
-          const resolved = await library.resolveMcpApps(settings.mcp, input.appRefs ?? []);
-          effectiveAppIds = resolved.map((app) => app.id);
-          const localApps = resolved.filter((app) => app.executor === 'everchat');
-          const providerApps = resolved.filter((app) => app.executor === 'provider');
+          const vendor = hostedMcpVendor(generationConfig);
+          const resolution = await library.resolveMcpApps(settings.mcp, input.appRefs ?? [], {
+            vendor,
+          });
+          const forced = (reasons: readonly string[] | undefined) =>
+            Boolean(
+              reasons?.some(
+                (reason) => reason === 'message-mention' || reason === 'conversation-override',
+              ),
+            );
+          const labels = {
+            not_found: '找不到该应用',
+            disabled: '该应用已被禁用',
+            oauth_required: '该应用尚未连接或需要重新进行 OAuth 授权',
+            provider_consent_required: '该应用需要重新确认供应商托管授权',
+            provider_tools_unavailable: '该应用的固定工具子集不可用',
+            catalog_unavailable: '暂时无法读取该应用的工具目录',
+            changed: '该应用配置已变化，请重试',
+          } as const;
+          const blocked = resolution.unavailable.find((failure) => forced(failure.reasons));
+          if (blocked)
+            throw new AppError(
+              problem('TOOL_INVALID'),
+              `应用「${blocked.name}」不可用：${labels[blocked.reason]}。`,
+            );
+          const toolCalls = canAttemptCapability(generationConfig.modelMetadata, 'toolCalls');
+          const canCombine = !nativeWeb.length || canCombineServerAndLocalTools(generationConfig);
+          const localApps: ResolvedMcpApp[] = [];
+          const providerApps: ResolvedMcpApp[] = [];
+          for (const app of resolution.available) {
+            if (app.executor === 'everchat') {
+              if (!toolCalls || !canCombine) {
+                if (forced(app.selectionReasons))
+                  throw new AppError(
+                    problem('TOOL_INVALID'),
+                    `当前模型或联网方式不支持应用「${app.name}」，请取消该应用后重试。`,
+                  );
+                continue;
+              }
+              localApps.push(app);
+            } else {
+              if (
+                !vendor ||
+                !providerHostedMcpSupported(vendor, app.permission, app.providerTools ?? [])
+              ) {
+                if (forced(app.selectionReasons))
+                  throw new AppError(
+                    problem('TOOL_INVALID'),
+                    `当前模型供应商不能托管应用「${app.name}」的工具或权限策略，请改用 EverChat 执行或取消该应用。`,
+                  );
+                continue;
+              }
+              providerApps.push(app);
+            }
+          }
+          effectiveAppIds = [...localApps, ...providerApps].map((app) => app.id);
           if (localApps.length) {
-            if (nativeWeb.length && !canCombineServerAndLocalTools(generationConfig))
-              throw new AppError(
-                problem('TOOL_INVALID'),
-                '当前模型不能同时使用内置联网工具和远程应用。',
-              );
             generationConfig.mcpApps = localApps;
             assertWebToolSupport(generationConfig.modelMetadata, [
               MCP_DISCOVER_TOOL,
@@ -1243,18 +1291,6 @@ export class Conversation extends DurableObject<Env> {
             ]);
           }
           if (providerApps.length) {
-            const vendor = hostedMcpVendor(generationConfig);
-            if (
-              !vendor ||
-              providerApps.some(
-                (app) =>
-                  !providerHostedMcpSupported(vendor, app.permission, app.providerTools ?? []),
-              )
-            )
-              throw new AppError(
-                problem('TOOL_INVALID'),
-                '当前模型供应商不能托管这些远程 MCP 工具或权限策略。',
-              );
             generationConfig.remoteMcp = providerApps.map((app) => ({
               id: app.id,
               revision: app.revision,
@@ -2287,8 +2323,24 @@ export class Conversation extends DurableObject<Env> {
       );
       await this.ctx.storage.sync();
       signal.throwIfAborted();
+      const library = this.env.LIBRARY.getByName('personal');
       const result = await callRemoteMcpTool(
-        { endpoint: authorization.endpoint, token: authorization.token },
+        {
+          endpoint: authorization.endpoint,
+          token: authorization.token,
+          ...(authorization.refreshable
+            ? {
+                refreshToken: async () =>
+                  (
+                    await library.refreshMcpCallCredential(snapshot, {
+                      app: call.input.app,
+                      tool: call.input.tool,
+                      arguments: call.input.arguments,
+                    })
+                  ).token ?? '',
+              }
+            : {}),
+        },
         call.input.tool,
         call.input.arguments,
         signal,
@@ -2374,8 +2426,23 @@ export class Conversation extends DurableObject<Env> {
       );
       await this.ctx.storage.sync();
       signal.throwIfAborted();
+      const library = this.env.LIBRARY.getByName('personal');
       const result = await callRemoteMcpTool(
-        credential,
+        {
+          endpoint: credential.endpoint,
+          token: credential.token,
+          ...(credential.refreshable
+            ? {
+                refreshToken: async () =>
+                  (
+                    await library.refreshRemoteMcpCredential(selected, {
+                      connection: call.input.connection,
+                      tool: call.input.tool,
+                    })
+                  ).token ?? '',
+              }
+            : {}),
+        },
         call.input.tool,
         call.input.arguments,
         signal,
@@ -2429,24 +2496,32 @@ export class Conversation extends DurableObject<Env> {
     const request = this.toolRequest(messageId);
     if (!request || this.deletedAt)
       throw new AppError(problem('NOT_FOUND'), '找不到待确认的调用。');
-    if (approve && remember) {
-      const state = this.tools.state(request.rootId);
-      const call = this.tools
-        .publicCalls(state.runId)
-        .find((item) => item.call.id === callId)?.call;
-      if (call && !('invalid' in call) && call.name === MCP_CALL_TOOL && call.approval) {
-        const config = JSON.parse(this.run(state.runId)?.config ?? 'null') as ProviderConfig | null;
-        const snapshot = config?.mcpApps?.find((app) => app.id === call.approval!.appId);
-        if (!snapshot)
-          throw new AppError(problem('TOOL_INVALID'), '应用快照已失效，请重新发送消息。');
-        await this.env.LIBRARY.getByName('personal').grantMcpTool(snapshot, call.approval);
-      }
-    }
+    const state = this.tools.state(request.rootId);
+    const call = this.tools.publicCalls(state.runId).find((item) => item.call.id === callId)?.call;
+    const config = JSON.parse(this.run(state.runId)?.config ?? 'null') as ProviderConfig | null;
+    const approval =
+      call && !('invalid' in call) && call.name === MCP_CALL_TOOL ? call.approval : undefined;
+    const snapshot = approval
+      ? config?.mcpApps?.find((app) => app.id === approval.appId)
+      : undefined;
+    // Conversation's journal is the authority for the approval decision. The
+    // cross-DO persistent grant is an idempotent follow-up and never decides
+    // whether the approved call proceeds.
     const { reference, change } = this.ctx.storage.transactionSync(() => ({
       reference: this.tools.decideRemoteCall(request.rootId, callId, approve),
       change: this.refreshToolMessage(request.rootId, conversationId),
     }));
     if (change) this.broadcast(change);
+    let remembered: boolean | undefined;
+    if (approve && remember && snapshot && approval) {
+      remembered = false;
+      try {
+        await this.env.LIBRARY.getByName('personal').grantMcpTool(snapshot, approval);
+        remembered = true;
+      } catch {
+        // The one-off approval remains valid; the user can approve again to retry remembering.
+      }
+    }
     await this.ctx.storage.sync();
     this.ctx.waitUntil(
       (async () => {
@@ -2459,7 +2534,9 @@ export class Conversation extends DurableObject<Env> {
         });
       })().catch(() => {}),
     );
+    return remembered === undefined ? { ok: true } : { ok: true, remembered };
   }
+
   async failToolTask(taskId: string): Promise<ToolTaskState> {
     const state = this.toolTaskState(taskId);
     if (state.status === 'active')
